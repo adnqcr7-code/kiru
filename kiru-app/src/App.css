@@ -1,0 +1,830 @@
+/* KIRU v1 — Premiere-style pro layout, black theme only.
+   Pure black / dark greys, white text, one accent orange #ff6b2c.
+   Plain, tool-like. No purple, no gradients, no emojis. */
+
+* { box-sizing: border-box; }
+
+html, body, #root { height: 100%; margin: 0; }
+:root {
+  color-scheme: dark;
+  /* Round 6 design tokens: two radii only (controls / cards),
+     three ink levels, all >= ~7:1 on the panel blacks. */
+  --r-control: 4px;
+  --r-card: 6px;
+  --ink: #f2f2f2;
+  --ink-2: #dcdcdc;
+  --ink-3: #bdbdbd;
+}
+html { color-scheme: dark; }
+::selection { background: #ff6b2c; color: #000; }
+
+body {
+  /* Panel-black, not void-black: the pre-React paint reads as the
+     app loading, not a dead screen (see #root:empty below). */
+  background: #0d0d0d;
+  color: var(--ink);
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.3;
+  overflow: hidden;
+}
+
+.app { display: flex; flex-direction: column; height: 100vh; background: #000; }
+
+button {
+  background: #1a1a1a;
+  color: var(--ink);
+  border: 1px solid #3d3d3d;
+  border-radius: var(--r-control);
+  padding: 4px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+button:hover { background: #262626; border-color: #666; }
+button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid #ff6b2c; outline-offset: 1px;
+}
+button:disabled { opacity: 0.4; cursor: default; }
+/* Fix2: the disabled "Key it (CorridorKey)" button was faint
+ * grey-on-dark and unreadable — a disabled button still has to
+ * be legible, especially when its tooltip carries the licence. */
+.ck-btn:disabled { opacity: 0.85; color: #d8d8d8; background: #2a2a2a; }
+
+/* Fix2: the app root is focusable (Space without a prior click) —
+ * focusing it must not draw an outline around the whole window. */
+.app:focus { outline: none; }
+
+/* Fix2: edge-drag trim handles on V1 clips — 8px strips at each
+ * end, visible on hover/selection, ew-resize cursor. */
+.trim-handle {
+  position: absolute; top: 0; bottom: 0; width: 8px; z-index: 4;
+  cursor: ew-resize; opacity: 0; background: transparent;
+  /* Invisible handles must not arm from an ordinary click. */
+  pointer-events: none;
+}
+.trim-handle-l { left: 0; }
+.trim-handle-r { right: 0; }
+.tl-block:hover .trim-handle, .tl-block.selected .trim-handle { opacity: 1; background: rgba(255, 107, 44, 0.35); pointer-events: auto; }
+
+/* Custom dark tooltips (fix #11): native `title` tooltips stick as blank
+ * white boxes in bare xvfb / WebKitGTK, so hover text uses data-tip +
+ * this ::after instead. Placed EARLY on purpose: later rules that set
+ * position:absolute on their own elements (.tl-block, .kf-dot,
+ * .trans-marker, .menu-drop) win over this at equal specificity.
+ * Range inputs keep their native title (inputs can't render ::after). */
+[data-tip] { position: relative; }
+[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%);
+  background: #1c1c1c; color: var(--ink); border: 1px solid #666;
+  padding: 4px 8px; border-radius: var(--r-control); font-size: 12px; line-height: 1.4;
+  width: max-content; max-width: 320px; white-space: normal;
+  z-index: 100; pointer-events: none; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);
+  text-align: left; font-weight: 400;
+}
+.accent-btn { background: #ff6b2c; border-color: #ff6b2c; color: #000; font-weight: 700; }
+.accent-btn:hover { background: #ff7d44; border-color: #ff7d44; }
+.wide-btn { width: 100%; margin-bottom: 6px; }
+.small-btn { padding: 2px 8px; font-size: 12px; }
+
+input[type="text"], input[type="number"], select {
+  background: #141414;
+  color: #fff;
+  border: 1px solid #3d3d3d;
+  border-radius: var(--r-control);
+  padding: 4px 7px;
+  font-size: 12.5px;
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  color-scheme: dark;
+}
+select {
+  background-color: #141414;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%23ffffff'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  padding-right: 24px;
+}
+select option { background: #141414; color: #fff; }
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; }
+input[type="number"] { -moz-appearance: textfield; appearance: none; }
+input[type="range"] { accent-color: #ff6b2c; width: 100%; touch-action: none; }
+/* Fix3 #10: a range drag is a drag, never a scroll gesture — without
+ * this the webview can turn a vertical slider drag into an inspector
+ * scroll (SliderField also stops pointer/wheel propagation). */
+
+.muted { color: var(--ink-3); }
+.small { font-size: 12.5px; }
+.panel-title { font-size: 12px; letter-spacing: 1.2px; color: #cfcfcf; font-weight: 700; }
+
+/* ---- Menu bar ---- */
+.menubar {
+  display: flex; align-items: center; gap: 4px;
+  height: 28px; flex: 0 0 28px;
+  padding: 0 10px;
+  background: #0d0d0d;
+  border-bottom: 1px solid #262626;
+}
+.brand { font-size: 16px; font-weight: 900; letter-spacing: 3px; color: #fff; margin-right: 10px; }
+.menus { display: flex; align-items: center; gap: 2px; }
+.menu { position: relative; }
+.menu-btn {
+  background: transparent; border: none; padding: 3px 8px; font-size: 13px; color: #eeeeee;
+}
+.menu-btn:hover { background: #262626; }
+.menu-drop {
+  position: absolute; top: 26px; left: 0; z-index: 50;
+  min-width: 210px;
+  background: #161616; border: 1px solid #3d3d3d; border-radius: var(--r-card);
+  padding: 5px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7);
+  display: flex; flex-direction: column;
+}
+.menu-item {
+  background: transparent; border: none; text-align: left;
+  padding: 6px 10px; font-size: 12.5px; border-radius: var(--r-control);
+}
+.menu-item:hover:not(:disabled) { background: #2a2a2a; }
+.menu-right { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.menu-right .accent-btn, .menu-right .export-preset { flex: 0 0 auto; }
+/* Fix #3: the aspect switch is a fixed-width group — both segments are
+ * real buttons with stable hit areas, and the group never moves when the
+ * aspect changes (the 9:16 warning moved to the status bar). */
+.aspect-switch { display: flex; flex: 0 0 auto; border: 1px solid #3d3d3d; border-radius: var(--r-control); overflow: hidden; }
+.aspect-btn { background: transparent; border: none; border-radius: 0; padding: 3px 8px; font-size: 12px; color: var(--ink-3); font-family: ui-monospace, monospace; min-width: 50px; }
+.aspect-btn:hover { background: #262626; color: #fff; }
+.aspect-btn.active { background: #ff6b2c; color: #000; font-weight: 700; }
+.aspect-note { font-size: 12px; color: #ffd23f; white-space: nowrap; }
+.seq-label { font-size: 12px; color: var(--ink-3); font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* ---- Tool tabs ---- */
+.tool-tabs {
+  display: flex; gap: 2px;
+  flex: 0 0 30px; height: 30px;
+  padding: 3px 10px;
+  background: #0d0d0d;
+  border-bottom: 1px solid #262626;
+  align-items: center;
+}
+.tool-tab {
+  background: transparent; border: 1px solid transparent; border-radius: var(--r-control);
+  padding: 3px 12px; font-size: 12.5px; color: var(--ink-3);
+}
+.tool-tab:hover { color: #fff; background: #1a1a1a; }
+.tool-tab.active { background: #1f1f1f; color: #fff; border-color: #333; }
+
+/* ---- Main row: left panel | program | inspector ---- */
+.main { flex: 1; display: flex; min-height: 0; }
+
+/* Left panel: tree + media grid */
+.left-panel {
+  flex: 0 0 260px; min-width: 0;
+  display: flex;
+  background: #0d0d0d;
+  border-right: 1px solid #262626;
+  overflow: hidden;
+}
+.tree-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 4px;
+  width: 100%; background: transparent; border: none; border-radius: var(--r-control);
+  padding: 4px 5px; font-size: 12.5px; text-align: left; color: #e9e9e9;
+}
+.tree-row:hover { background: #1f1f1f; }
+.tree-row.active { background: #262626; color: #fff; }
+.media-col { flex: 1; min-width: 0; padding: 8px; overflow-y: auto; display: flex; flex-direction: column; }
+.media-col > * { flex-shrink: 0; }
+.search-input { margin-bottom: 6px; }
+.media-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.bin-item { cursor: pointer; border: 1px solid #2e2e2e; border-radius: var(--r-card); overflow: hidden; background: #141414; }
+.bin-item:hover { border-color: #ff6b2c; }
+.bin-item img { width: 100%; height: 46px; object-fit: cover; display: block; background: #000; }
+.bin-thumb-ph { width: 100%; height: 46px; background: #1a1a1a; }
+.bin-item-label { padding: 5px 6px 1px; font-size: 12px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bin-item-meta { padding: 0 6px 6px; font-size: 12px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bin-hint { margin-top: 8px; font-size: 12px; line-height: 1.4; }
+.tab-pane { flex: 1; padding: 9px; overflow-y: auto; }
+.title-row { margin-bottom: 8px; }
+.title-row input { margin-top: 4px; }
+
+/* Program monitor */
+.program-col {
+  flex: 1; display: flex; flex-direction: column;
+  padding: 6px 8px 4px; min-width: 0;
+  background: #000;
+}
+.preview-wrap {
+  flex: 1; min-height: 0;
+  background: #000;
+  border: 1px solid #333;
+  border-radius: var(--r-card);
+  display: flex; align-items: center; justify-content: center;
+  position: relative;
+  overflow: hidden;
+  container-type: size;
+}
+.preview-zoom { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.video-box { position: relative; aspect-ratio: 16 / 9; width: min(100cqw, 177.78cqh); height: min(100cqh, 56.25cqw); display: flex; align-items: center; justify-content: center; line-height: 0; }
+.video-box video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+/* 9:16 canvas (fix #8): the video box goes tall and centre-crops the
+ * 16:9 source (object-fit: cover) — what a 9:16 export would show — over
+ * a blurred fill of the active clip's thumbnail. Preview only. */
+.aspect-bg {
+  position: absolute; inset: 0; z-index: 0;
+  background-size: cover; background-position: center;
+  filter: blur(24px) brightness(0.45);
+}
+.preview-wrap.aspect-916 .preview-zoom { z-index: 1; }
+.preview-wrap.aspect-916 .video-box { width: auto; height: 100%; aspect-ratio: 9 / 16; max-width: 100%; }
+.preview-wrap.aspect-916 .video-box video { object-fit: cover; }
+.caption-overlay {
+  position: absolute;
+  left: 50%; transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 24px; font-weight: 800;
+  line-height: 1.3;
+  padding: 6px 18px;
+  border-radius: var(--r-card);
+  max-width: 90%;
+  text-align: center;
+  pointer-events: none;
+  z-index: 3;
+  /* Fix3 #5: NEVER break a word in half ("NEON SAKURA" rendered as
+   * NEON / SAKUR / A). Wrap at word boundaries only; a too-long title
+   * clips instead of splitting a word. */
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: none;
+  text-wrap: balance;
+  overflow: hidden;
+}
+.caption-overlay.bottom { bottom: 20px; }
+.caption-overlay.top { top: 20px; }
+/* Fix #2: in 9:16 the frame is narrow — the caption stays inside it with
+ * a smaller font and tighter padding instead of overflowing the sides.
+ * Fix3 #5: 16px so a short title like "NEON SAKURA" fits on one line
+ * instead of wrapping at all. */
+.preview-wrap.aspect-916 .caption-overlay {
+  max-width: 88%;
+  font-size: 16px;
+  padding: 4px 10px;
+}
+.preview-empty { position: absolute; color: var(--ink-2); font-size: 13px; background: rgba(0, 0, 0, 0.65); padding: 6px 14px; border-radius: var(--r-card); }
+.video-error {
+  position: absolute; top: 8px; left: 8px; right: 8px;
+  background: #3a0d0d; color: #ffb3b3; border: 1px solid #7a1f1f;
+  font-size: 12.5px; padding: 6px 10px; border-radius: var(--r-card); z-index: 4;
+  line-height: 1.4;
+}
+.program-scrub { margin: 6px 0 3px; }
+/* Fix #1: the scrubber's fill is drawn from the same playhead clock as the
+ * timecode (inline gradient in App.tsx). appearance:none lets the gradient
+ * show as the track; the thumb is drawn explicitly for both engines. */
+.program-scrub { -webkit-appearance: none; appearance: none; height: 6px; border-radius: 3px; outline-offset: 2px; }
+.program-scrub::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 2px solid #ff6b2c; cursor: pointer; }
+.program-scrub::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #ff6b2c; cursor: pointer; }
+.transport { display: flex; align-items: center; gap: 8px; }
+.transport-btns { display: flex; gap: 4px; margin: 0 auto; }
+.transport-btns button { min-width: 34px; }
+.play-btn { font-weight: 700; }
+.timecode { font-family: ui-monospace, monospace; font-size: 13px; white-space: nowrap; }
+.tc-now { color: #4da3ff; }
+
+/* Inspector */
+.inspector {
+  flex: 0 0 256px; min-width: 0; overflow-x: hidden;
+  background: #0d0d0d;
+  border-left: 1px solid #262626;
+  overflow-y: auto;
+}
+.insp-tabs { display: flex; border-bottom: 1px solid #262626; position: sticky; top: 0; background: #0d0d0d; z-index: 2; }
+.insp-tab {
+  flex: 1; background: transparent; border: none; border-bottom: 2px solid transparent;
+  border-radius: 0; padding: 7px 2px; font-size: 12.5px; color: var(--ink-3);
+}
+.insp-tab.active { color: #fff; border-bottom-color: #ff6b2c; }
+.inspector .panel-title { padding: 8px 10px 0; }
+.clip-name { font-weight: 700; margin: 8px 10px 2px; font-size: 14px; overflow-wrap: anywhere; }
+.inspector .muted.small { margin: 0 10px; line-height: 1.4; }
+.insp-section { border-bottom: 1px solid #262626; }
+.section-head {
+  display: flex; justify-content: space-between; align-items: center;
+  width: 100%; background: transparent; border: none; border-radius: 0;
+  padding: 5px 10px; font-size: 13px; font-weight: 700; color: var(--ink); text-align: left;
+}
+.section-head:hover { background: #161616; }
+.section-body { padding: 2px 10px 7px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.num-field { display: block; font-size: 12.5px; color: #cfcfcf; }
+.num-field input { margin-top: 2px; }
+.slider-field { display: block; margin-top: 6px; font-size: 12.5px; }
+.slider-label { display: flex; justify-content: space-between; align-items: center; gap: 6px; color: #e9e9e9; }
+.slider-val { color: #4da3ff; font-family: ui-monospace, monospace; }
+.field { display: block; margin: 8px 10px 0; font-size: 12.5px; color: #dcdcdc; }
+.field input, .field select { margin-top: 3px; }
+.field-row { display: flex; gap: 6px; margin: 0 10px; }
+.field-row .field { flex: 1; min-width: 0; margin-left: 0; margin-right: 0; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.preset-btn { font-size: 12px; padding: 4px 9px; }
+.preset-btn.active { font-weight: 700; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px; }
+
+/* Timeline */
+.timeline {
+  flex: 0 0 184px;
+  background: #0d0d0d;
+  border-top: 1px solid #262626;
+  padding: 5px 10px 6px;
+  display: flex; flex-direction: column;
+}
+.timeline-head { display: flex; align-items: center; gap: 10px; margin-bottom: 3px; }
+/* Bigger type must never push Split at playhead off-screen: the
+   descriptive text ellipsises, title and button keep their size. */
+.timeline-head .panel-title { flex: 0 0 auto; white-space: nowrap; }
+.timeline-head .muted { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.timeline-head button { flex: 0 0 auto; }
+.tl-body { position: relative; flex: 1; min-height: 0; }
+.ruler {
+  position: relative; height: 22px; margin-left: 110px;
+  border-bottom: 1px solid #262626;
+  cursor: pointer;
+  touch-action: none;
+}
+.ruler-label {
+  position: absolute; top: 3px; transform: translateX(2px);
+  font-size: 11px; color: #cfcfcf; font-family: ui-monospace, monospace;
+  white-space: nowrap;
+  /* Labels must not create dead zones in the ruler band. */
+  pointer-events: none;
+}
+.tl-track { display: flex; border-bottom: 1px solid #1a1a1a; }
+.tl-track-head {
+  flex: 0 0 110px;
+  display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px;
+  padding: 2px 5px;
+  border-right: 1px solid #262626;
+  overflow: hidden;
+}
+.tl-track-name { font-size: 12px; font-weight: 700; color: var(--ink); white-space: nowrap; }
+.tl-track-btns { display: flex; gap: 3px; }
+.track-btn { padding: 1px 5px; font-size: 11px; background: #1c1c1c; color: #e2e2e2; border-color: #3d3d3d; }
+.track-btn.on { color: #ff8a50; border-color: #ff6b2c; background: #2a1a10; }
+.tl-lane {
+  position: relative; flex: 1; min-width: 0;
+  background: #141414;
+  overflow: hidden;
+}
+.tl-track.tr-v1 .tl-lane { height: 40px; } /* V1 */
+.tl-track.tr-v3 .tl-lane, .tl-track.tr-v2 .tl-lane { height: 23px; } /* V3, V2 */
+.tl-track.tr-a1 .tl-lane { height: 21px; } /* A1 */
+.tl-track.tr-trans .tl-lane { height: 17px; } /* TR mini-lane */
+.tl-block {
+  position: absolute; top: 2px; bottom: 2px;
+  overflow: hidden; cursor: pointer;
+  border-radius: var(--r-control);
+  background: #222;
+  border: 1px solid #3d3d3d;
+  border-top: 3px solid #ff6b2c;
+  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 1.25;
+  white-space: nowrap;
+  /* Fix #4: timeline labels clip with an ellipsis instead of colliding
+   * into the next block (applies to the raw-text title/overlay/sfx blocks
+   * as well as the V1 label divs). */
+  text-overflow: ellipsis;
+}
+.tl-block:hover { background: #2e2e2e; }
+.tl-block.selected { outline: 2px solid #ff6b2c; outline-offset: -2px; background: #333; }
+.tl-track-dimmed .tl-lane { opacity: 0.45; }
+.tl-track-dimmed .tl-track-name { color: #a8a8a8; }
+.audio-block { background: #14201a; }
+.kf-dot {
+  position: absolute; bottom: 2px; z-index: 3;
+  width: 8px; height: 8px; margin-left: -4px;
+  border-radius: 50%; background: #fff; border: 2px solid #ff6b2c;
+  cursor: pointer;
+}
+.kf-dot-sel { background: #ff6b2c; border-color: #fff; }
+.color-chip {
+  display: inline-block; width: 12px; height: 12px; border-radius: var(--r-control);
+  margin-right: 6px; vertical-align: -1px; border: 1px solid rgba(255, 255, 255, 0.35);
+}
+.bin-dots { display: inline-flex; gap: 3px; margin-right: 5px; vertical-align: 1px; }
+.bin-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
+.bin-audio-ph {
+  display: flex; align-items: center; justify-content: center;
+  color: var(--ink-3); font-size: 12px;
+}
+.audio-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 6px; margin-bottom: 0;
+  background: #161616; border: 1px solid #2e2e2e; border-radius: var(--r-card) var(--r-card) 0 0;
+  cursor: pointer;
+}
+/* Fix3 #9: the selected A1 clip's row reads as selected. */
+.audio-row-sel { border-color: #ff6b2c; background: #241a15; }
+/* Fix #19: A1 fade sliders sit directly under the clip's volume row. */
+.audio-clip-block { margin-bottom: 4px; }
+.audio-clip-block .audio-row { border-bottom: none; }
+.audio-fades {
+  padding: 2px 8px 8px;
+  background: #161616; border: 1px solid #2e2e2e; border-top: none;
+  border-radius: 0 0 var(--r-card) var(--r-card);
+}
+.audio-fades .slider-field { margin-top: 4px; }
+.audio-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.kf-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 6px; margin-bottom: 4px;
+  background: #161616; border: 1px solid #2e2e2e; border-radius: var(--r-card);
+  cursor: pointer;
+  /* Fix #12: keyframe/speed rows no longer wrap and clip — they scroll
+   * horizontally inside the row instead of spilling out of the panel. */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.kf-row > * { flex-shrink: 0; }
+/* Fix3 #4: the keyframe delete is a compact × that fits in 280px. */
+.kf-del { padding: 1px 7px; font-size: 14px; line-height: 1.2; }
+.kf-row input, .kf-row select { min-width: 0; }
+.kf-row:hover { background: #1f1f1f; }
+.kf-row-sel { border-color: #ff6b2c; background: #241a15; }
+.kf-row select { width: auto; flex: 0 0 auto; padding: 2px 18px 2px 5px; font-size: 12px; }
+.kf-time { font-family: ui-monospace, monospace; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.easing-graph { background: #0d0d0d; border: 1px solid #2e2e2e; border-radius: var(--r-card); width: 100%; height: auto; }
+.tl-block-label {
+  font-weight: 700; font-size: 12px; position: relative; z-index: 2;
+  overflow: hidden; text-overflow: ellipsis;
+  background: rgba(0, 0, 0, 0.62); padding: 1px 6px;
+  border-radius: var(--r-control); width: fit-content; max-width: 100%;
+}
+/* Fix3 #6: on V1 blocks the label is a flex row — the name ellipsises,
+ * the split-half suffix ("1/2") sits in its own span that never clips. */
+.tl-block-label.v1-label { display: flex; }
+.tl-label-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tl-label-part { flex-shrink: 0; margin-left: 2px; }
+.tl-block-meta {
+  font-size: 11px; color: #e6e6e6; position: relative; z-index: 2;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  background: rgba(0, 0, 0, 0.55); padding: 0 5px; margin-top: 1px;
+  border-radius: var(--r-control); width: fit-content; max-width: 100%;
+}
+/* A1 lane fits one line only; the vol/fade meta was half-clipped
+   there before. It stays readable in the Audio tab rows instead. */
+.audio-block .tl-block-label { padding: 0 5px; }
+.audio-block .tl-block-meta { display: none; }
+.tl-film {
+  position: absolute; inset: 0;
+  background-repeat: repeat-x; background-size: auto 100%;
+  opacity: 0.45; z-index: 1;
+}
+.title-block { background: #2c2c2c; border-top-color: #ff6b2c; border-left: 3px solid #ff6b2c; color: #fff; }
+.overlay-block { background: #262626; border-top-color: #bdbdbd; color: #f0f0f0; }
+.sfx-block { background: #21302a; border-top-color: #5a9a7a; color: #dff2e6; }
+.tl-empty { font-size: 12px; color: #a8a8a8; padding: 3px 8px; display: block; }
+.tl-playhead {
+  position: absolute; top: 22px; bottom: 0; width: 2px;
+  background: #ff6b2c; pointer-events: none; z-index: 5;
+}
+.tl-playhead::before {
+  content: ""; position: absolute; top: -22px; left: -5px;
+  border: 6px solid transparent; border-top: 8px solid #ff6b2c;
+}
+
+/* ---- Round 3: filter library, templates, transitions, captions, mask ---- */
+
+/* Filter library (Effects tab) */
+/* minmax(0,1fr): bare 1fr tracks size to the nowrap descriptor's
+   min-content and push the right column past the panel edge. */
+.filter-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; margin-top: 7px; }
+.filter-card {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow: hidden;
+  background: #141414; border: 1px solid #2e2e2e; border-radius: var(--r-card);
+  padding: 6px; text-align: left; cursor: pointer;
+}
+.filter-card:hover { border-color: #555; }
+.filter-card.active { border-width: 2px; padding: 5px; }
+.filter-swatch { display: block; width: 100%; height: 48px; border-radius: var(--r-control); overflow: hidden; background: #000; }
+.filter-swatch img { width: 100%; height: 48px; object-fit: cover; display: block; }
+.filter-name { font-size: 12.5px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+/* Templates (Media tab) — collapsed behind a disclosure by default so
+   the media bin shows thumbnails instead of three template rows. */
+.templates-block { border-bottom: 1px solid #262626; padding-bottom: 7px; margin-bottom: 7px; max-height: 240px; overflow-y: auto; }
+.templates-block .panel-title { padding: 0; }
+.templates-toggle {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  width: 100%; background: transparent; border: none; border-radius: var(--r-control);
+  /* Right padding keeps the show/hide text clear of the panel
+     scrollbar / right edge instead of clipping against it. */
+  padding: 2px 10px 2px 0; text-align: left;
+}
+.templates-toggle .panel-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.templates-toggle .muted { flex-shrink: 0; white-space: nowrap; }
+.templates-toggle:hover { background: #1a1a1a; }
+.template-row {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  width: 100%; background: #141414; border: 1px solid #2e2e2e; border-radius: var(--r-card);
+  padding: 6px 8px; margin-top: 6px; text-align: left;
+}
+.template-row:hover { border-color: #ff6b2c; }
+.template-label { font-size: 13px; font-weight: 700; color: #fff; }
+
+/* Transitions */
+.trans-row { margin-bottom: 6px; border: 1px solid #2e2e2e; border-radius: var(--r-card); overflow: hidden; }
+.trans-row-sel { border-color: #ff6b2c; }
+.trans-editor { padding: 6px 8px 8px; background: #141414; }
+.trans-marker {
+  position: absolute; top: 1px; height: 15px; z-index: 4;
+  transform: translateX(-50%);
+  background: #2c2c2c; border: 1px solid #ff6b2c; border-radius: var(--r-control);
+  color: #ff8a50; font-size: 10px; font-weight: 700;
+  padding: 0 5px; white-space: nowrap; cursor: pointer;
+  display: flex; align-items: center;
+  overflow: hidden;
+}
+.trans-marker:hover { background: #333; }
+.trans-marker-sel { background: #ff6b2c; color: #000; }
+
+/* Fix3 #3: seek hold frame — the last painted frame, held over the
+ * video while a seek / source switch lands. Sits above the videos,
+ * below captions (z-index 3) and the mask outline. */
+.seek-hold-canvas {
+  position: absolute; inset: 0; z-index: 2;
+  width: 100%; height: 100%; object-fit: contain; background: #000;
+  pointer-events: none;
+  display: none;
+}
+.preview-wrap.aspect-916 .seek-hold-canvas { object-fit: cover; }
+
+/* Decoder decks + mask wrapper */
+.video-mask-wrap {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; align-items: center; justify-content: center;
+}
+.video-mask-wrap video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.mask-outline {
+  position: absolute; z-index: 3; pointer-events: none;
+  border: 2px dashed #ff6b2c; border-radius: 2px;
+}
+.mask-outline.circle { border-radius: 50%; }
+
+/* Caption animations — run once when the caption mounts (at caption start).
+   Keyframes keep the -50% centring translate from .caption-overlay.
+   (Typewriter is NOT here: it reveals by playhead time in App.tsx so it
+   matches the export — fix #15.) */
+.cap-pop { animation: cap-pop 0.4s cubic-bezier(0.2, 1.4, 0.4, 1) both; }
+.cap-slide { animation: cap-slide 0.4s ease-out both; }
+.cap-fade { animation: cap-fade 0.45s ease-in both; }
+@keyframes cap-pop {
+  0% { transform: translateX(-50%) scale(0.6); opacity: 0; }
+  60% { transform: translateX(-50%) scale(1.08); opacity: 1; }
+  100% { transform: translateX(-50%) scale(1); opacity: 1; }
+}
+@keyframes cap-slide {
+  0% { transform: translateX(-50%) translateY(14px); opacity: 0; }
+  100% { transform: translateX(-50%) translateY(0); opacity: 1; }
+}
+@keyframes cap-fade {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+/* Speed keyframe dots are amber so they read apart from motion dots. */
+.kf-dot-speed { border-color: #ffd23f; }
+.kf-dot-speed.kf-dot-sel { background: #ffd23f; border-color: #fff; }
+
+/* Status bar */
+.statusbar {
+  display: flex; align-items: center; gap: 10px;
+  flex: 0 0 24px;
+  padding: 3px 12px;
+  background: #0d0d0d;
+  border-top: 1px solid #262626;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.status-msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.export-status { margin-left: auto; flex: 0 0 auto; display: flex; align-items: center; gap: 8px; color: #fff; white-space: nowrap; }
+.progress-bar {
+  display: inline-block; width: 128px; height: 8px; flex: 0 0 auto;
+  background: #2e2e2e; border-radius: 999px; overflow: hidden;
+}
+.progress-bar span { display: block; height: 100%; background: #ff6b2c; }
+
+/* Round 4 Part A — auto captions + background removal */
+.ai-panel { margin-top: 8px; padding: 9px; border: 1px solid #2e2e2e; border-radius: var(--r-card); background: #141414; }
+.ai-panel .panel-title { margin: 0 0 6px; }
+.cap-progress { width: 100%; height: 8px; background: #2e2e2e; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+.cap-progress-fill { display: block; height: 100%; background: #ff6b2c; }
+.cue-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+.cue-row span { flex: 0 0 34px; text-align: right; }
+.cue-row input { flex: 1; min-width: 0; }
+.auto-cap-block { background: #3a2a12; border-top-color: #ffd23f; border-left: 3px solid #ffd23f; }
+.cutout-overlay {
+  position: absolute; inset: 0; z-index: 5; line-height: 0;
+  background:
+    linear-gradient(45deg, #333 25%, transparent 25%, transparent 75%, #333 75%),
+    linear-gradient(45deg, #333 25%, #1a1a1a 25%, #1a1a1a 75%, #333 75%);
+  background-size: 24px 24px; background-position: 0 0, 12px 12px;
+}
+.cutout-overlay img { width: 100%; height: 100%; object-fit: contain; display: block; }
+/* Round-4 fix #9: the cutout frame carries the monitor's transform
+ * (scale / pan / rotation / crop) so the cutout sits exactly where
+ * the person is on screen; the label + close button stay outside it. */
+.cutout-frame { position: absolute; inset: 0; line-height: 0; }
+.cutout-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.cutout-marker {
+  position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+  border: 2px solid #ff6b2c; border-radius: 50%; background: transparent;
+  pointer-events: none; line-height: 0;
+}
+.cutout-label {
+  position: absolute; left: 8px; bottom: 8px; line-height: 1.3;
+  background: rgba(0, 0, 0, 0.7); color: #fff; font-size: 12px;
+  padding: 3px 8px; border-radius: var(--r-control); pointer-events: none;
+}
+.cutout-close { position: absolute; right: 8px; top: 8px; }
+
+/* Round 4 Part B — Performance panel + adaptive chips + hover preview */
+.perf-group { margin: 10px 10px 0; padding-bottom: 8px; border-bottom: 1px solid #262626; }
+.perf-group .panel-title { margin: 0 0 6px; }
+.perf-group .field { margin-top: 8px; }
+.adaptive-chip {
+  font-size: 12px; color: #ffd23f; white-space: nowrap; flex: 0 0 auto;
+  border: 1px solid #4d3d00; border-radius: 999px; padding: 2px 8px;
+  background: #1a1500;
+}
+.hover-preview {
+  position: absolute; top: 30px; transform: translateX(-50%);
+  width: 160px; border: 1px solid #666; border-radius: var(--r-card);
+  z-index: 5; pointer-events: none; background: #000;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+}
+
+/* ---- Round 5 ---- */
+.export-preset { width: auto; padding: 3px 22px 3px 7px; font-size: 12px; }
+.cue-stale-warn {
+  margin: 6px 0; padding: 8px; font-size: 12.5px; line-height: 1.45;
+  color: #ffd23f; background: #1a1500; border: 1px solid #4d3d00; border-radius: var(--r-card);
+}
+/* Compact Background section: grid rows, secondary detail folded. */
+.bg-compact .field { margin: 0; }
+.bg-compact .grid-2 { gap: 6px; }
+.bg-note { margin-top: 5px; line-height: 1.45; }
+.bg-actions { margin-top: 7px; }
+.bg-actions .small-btn { width: 100%; padding: 5px 4px; }
+.bg-confirm {
+  margin-top: 7px; padding: 8px; font-size: 12.5px; line-height: 1.45;
+  color: #ffd23f; background: #1a1500; border: 1px solid #4d3d00; border-radius: var(--r-card);
+}
+.bg-mask-row { display: flex; align-items: flex-start; gap: 9px; margin-top: 8px; }
+.bg-mask-thumb {
+  /* 96px wide, taller than 16:9 so portrait masks stay legible;
+     checkerboard shows through transparent/letterboxed areas. */
+  width: 96px; height: 80px; object-fit: contain; flex: 0 0 auto;
+  border: 1px solid #3d3d3d; border-radius: var(--r-card);
+  background-color: #1c1c1c;
+  background-image:
+    linear-gradient(45deg, #2e2e2e 25%, transparent 25%, transparent 75%, #2e2e2e 75%),
+    linear-gradient(45deg, #2e2e2e 25%, #1c1c1c 25%, #1c1c1c 75%, #2e2e2e 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+.bg-mask-thumb-empty {
+  display: flex; align-items: center; justify-content: center;
+  color: var(--ink-3); font-size: 12px;
+}
+.bg-mask-warn {
+  margin-top: 6px; padding: 7px 8px; font-size: 12.5px; line-height: 1.45;
+  color: #ffb3b3; background: #3a0d0d; border: 1px solid #7a1f1f; border-radius: var(--r-card);
+}
+.bg-details { margin-top: 7px; font-size: 12.5px; color: var(--ink-3); }
+.bg-details summary { cursor: pointer; color: var(--ink); padding: 3px 0; }
+.bg-details .muted { margin-top: 5px; line-height: 1.45; }
+.bg-corridor {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 7px; border-top: 1px solid #262626;
+}
+.bg-corridor .panel-title { padding: 0; }
+.bg-compact .muted.small { margin-left: 0; margin-right: 0; }
+.bg-compact .bg-note { margin-top: 5px; }
+
+/* ---- Round 6: boot state, scrollbars, coordinator hooks ---- */
+
+/* Loading state instead of a black void while React/project load.
+   #root:empty covers pre-mount; .boot-loading is for an explicit
+   loading screen in App.tsx if the coordinator adds one. */
+#root:empty, .boot-loading {
+  height: 100%;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px;
+  background: #0d0d0d; color: var(--ink-3); font-size: 13px;
+}
+#root:empty::before, .boot-loading .boot-brand {
+  content: "KIRU";
+  font-size: 30px; font-weight: 900; letter-spacing: 8px; color: #fff;
+}
+#root:empty::after { content: "Loading editor\2026"; }
+
+/* Thin dark scrollbars in the dense panels. */
+.inspector, .media-col, .tab-pane {
+  scrollbar-width: thin;
+  scrollbar-color: #5a5a5a transparent;
+}
+.inspector::-webkit-scrollbar, .media-col::-webkit-scrollbar,
+.tab-pane::-webkit-scrollbar { width: 10px; }
+.inspector::-webkit-scrollbar-thumb, .media-col::-webkit-scrollbar-thumb,
+.tab-pane::-webkit-scrollbar-thumb {
+  background: #5a5a5a; border-radius: 999px;
+  border: 2px solid #0d0d0d;
+}
+.inspector::-webkit-scrollbar-track, .media-col::-webkit-scrollbar-track,
+.tab-pane::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Export dialog hooks (no dialog exists in App.tsx yet — export is
+   menubar preset + status bar). If the coordinator adds one, these
+   keep it inside a 720p window with its own internal scroll. */
+.export-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 80;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px;
+}
+.export-dialog {
+  width: min(540px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  background: #141414; border: 1px solid #3d3d3d;
+  border-radius: 8px; padding: 16px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.75);
+}
+.export-dialog-title { font-size: 16px; font-weight: 800; margin: 0 0 10px; }
+.export-dialog .field { margin-left: 0; margin-right: 0; }
+.export-dialog-actions {
+  display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px;
+}
+
+/* Smaller windows: side panels give width back to the preview
+   instead of crushing it. Not triggered at 1280x720. */
+@media (max-width: 1150px) {
+  .left-panel { flex-basis: 236px; }
+  .inspector { flex-basis: 236px; }
+}
+@media (max-height: 680px) {
+  .timeline { flex-basis: 188px; }
+  .tl-track.tr-v1 .tl-lane { height: 48px; }
+  .tl-track.tr-v3 .tl-lane, .tl-track.tr-v2 .tl-lane { height: 21px; }
+  .tl-track.tr-a1 .tl-lane { height: 19px; }
+  .tl-track.tr-trans .tl-lane { height: 15px; }
+}
+
+.video-box > .aspect-bg { filter: brightness(0.85); }
+
+/* Round 7: preview-dominant layout + split filter swatches. */
+.left-panel [data-tip]:hover::after {
+  left: 0; right: auto; transform: none;
+  top: calc(100% + 6px); bottom: auto; max-width: 220px;
+}
+.inspector [data-tip]:hover::after {
+  left: auto; right: 0; transform: none;
+  top: calc(100% + 6px); bottom: auto; max-width: 220px;
+}
+.quick-start { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.quick-start > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quick-start button { flex-shrink: 0; }
+.filter-swatch-split { position: relative; }
+.filter-swatch-split img, .filter-swatch-half {
+  position: absolute; inset: 0; width: 100%; height: 48px; object-fit: cover; display: block;
+}
+.filter-swatch-split .filter-swatch-graded { clip-path: inset(0 0 0 50%); }
+.filter-swatch-split::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 50%;
+  width: 1px; background: rgba(255, 255, 255, 0.65);
+}
+.mask-playing-note {
+  position: absolute; left: 8px; bottom: 8px; z-index: 5;
+  background: rgba(0, 0, 0, 0.7); color: #fff; font-size: 12px;
+  padding: 3px 8px; border-radius: var(--r-control); pointer-events: none;
+  line-height: 1.3;
+}
+
+.bin-chips { display: flex; gap: 5px; margin-bottom: 7px; }
+.bin-chip { padding: 2px 10px; font-size: 12px; border-radius: 999px; color: var(--ink-3); }
+.bin-chip.active { background: #262626; color: #fff; border-color: #ff6b2c; }
+.filter-desc {
+  font-size: 11.5px; color: var(--ink-3); line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}
+.num-field-inline { display: flex; align-items: center; gap: 6px; }
+.num-field-inline > span { flex: 0 0 auto; white-space: nowrap; }
+.num-field-inline input { margin-top: 0; min-width: 0; }
+.transform-note { display: flex; align-items: center; }
+.anchor-details { margin-top: 6px; font-size: 12.5px; color: var(--ink-3); }
+.anchor-details summary { cursor: pointer; color: var(--ink); padding: 2px 0; }
+.anchor-details .grid-2 { margin-top: 4px; }

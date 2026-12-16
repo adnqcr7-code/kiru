@@ -1,0 +1,6 @@
+# KIRU MCP server runtime (Python 3.10+). FFmpeg/ffprobe must also be on PATH.
+numpy
+Pillow
+# Optional, only for local Whisper transcription / person segmentation:
+# faster-whisper
+# mediapipe

@@ -1,0 +1,1 @@
+{"mcpServers":{"kiru-remote":{"headers":{"Authorization":"Bearer <KIRU_MCP_BEARER_TOKEN from Vercel>"},"url":"https://kiru-remote-mcp.vercel.app/api/mcp"}}}

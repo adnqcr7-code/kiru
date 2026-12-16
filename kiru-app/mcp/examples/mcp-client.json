@@ -1,0 +1,13 @@
+{
+  "_comment": "Replace /ABSOLUTE/PATH/TO with your checkout path. Add one --root per directory containing projects, media, or outputs the AI may access. No roots = server refuses to start (fail-closed).",
+  "mcpServers": {
+    "kiru-ai": {
+      "command": "python3",
+      "args": [
+        "/ABSOLUTE/PATH/TO/kiru/kiru-app/mcp/kiru_mcp.py",
+        "--root", "/ABSOLUTE/PATH/TO/kiru",
+        "--root", "/ABSOLUTE/PATH/TO/your_files"
+      ]
+    }
+  }
+}
