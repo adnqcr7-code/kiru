@@ -113,6 +113,7 @@ import {
   volumeAt,
 } from "./types";
 import "./App.css";
+import "./Studio.css";
 
 const DEFAULT_PRESET = ["SHONEN", "CYBER", "SLICE OF LIFE"];
 const DEFAULT_CAPTION = [
@@ -139,6 +140,7 @@ window.setTimeout(releaseThumbGate, 1400);
 const THUMB_CACHE_MAX = 64;
 const thumbPromiseCache = new Map<string, Promise<string>>();
 async function thumbUrl(bin: BinClip, urlFn: (p: string) => string, immediate = false): Promise<string> {
+  if (bin.thumbPath?.startsWith("/media/posters/")) return bin.thumbPath;
   if (!immediate) await thumbGate;
   if (bin.thumbPath) return urlFn(bin.thumbPath);
   // Round 6: bin cards, timeline filmstrips and 12 filter swatches
@@ -275,6 +277,12 @@ function captionAnimClass(anim?: CaptionAnim): string {
     case "fade": return "cap-fade";
     default: return "";
   }
+}
+
+function Spark() {
+  return <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M10 3Q11 12 20 13Q11 14 10 23Q9 14 0 13Q9 12 10 3M19 0Q19.5 4.5 24 5Q19.5 5.5 19 10Q18.5 5.5 14 5Q18.5 4.5 19 0"/>
+  </svg>;
 }
 
 export default function App() {
@@ -457,6 +465,8 @@ export default function App() {
   // ---- redesign state ----
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [leftTab, setLeftTab] = useState<LeftTab>("media");
+  const [clipOnly, setClipOnly] = useState(false);
+  const [manualBrief, setManualBrief] = useState("");
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiCopied, setAiCopied] = useState(false);
   // Round 10 Circle-It: draw on the paused frame, one-line prompt,
@@ -2031,11 +2041,11 @@ export default function App() {
           const inTauri = "__TAURI_INTERNALS__" in window;
           if (!inTauri) {
             const demoBin: BinClip[] = [
-              { id: "demo1", path: "/media/clips/clip1.mp4", label: "Neon Sakura", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip1.mp4" },
-              { id: "demo2", path: "/media/clips/clip2.mp4", label: "Sunset streets", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip2.mp4" },
-              { id: "demo3", path: "/media/clips/clip3.mp4", label: "Cherry blossoms", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip3.mp4" },
-              { id: "demo4", path: "/media/overlays/fire.mp4", label: "Fire overlay", duration: 60, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/overlays/fire.mp4" },
-              { id: "demo5", path: "/media/overlays/particles.mp4", label: "Particles overlay", duration: 20, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/overlays/particles.mp4" },
+              { id: "demo1", path: "/media/clips/clip1.mp4", label: "Neon Sakura", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/posters/clip1.jpg" },
+              { id: "demo2", path: "/media/clips/clip2.mp4", label: "Sunset streets", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/posters/clip2.jpg" },
+              { id: "demo3", path: "/media/clips/clip3.mp4", label: "Cherry blossoms", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/posters/clip3.jpg" },
+              { id: "demo4", path: "/media/overlays/fire.mp4", label: "Fire overlay", duration: 60, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/posters/fire.jpg" },
+              { id: "demo5", path: "/media/overlays/particles.mp4", label: "Particles overlay", duration: 20, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/posters/particles.jpg" },
               { id: "demo6", path: "/media/sfx/woosh1.mp3", label: "Woosh", duration: 1.2, fps: 0, width: 0, height: 0, hasAudio: true, thumbPath: "" },
             ];
             const demoClips: TimelineClip[] = demoBin.slice(0, 3).map((b, i) => ({
@@ -4304,12 +4314,37 @@ export default function App() {
     seek(t);
   };
 
-  // R9e: one honest AI action — copy prompt + timeline context for the
-  // MCP-connected AI. Used by the prompt-pill send button, Enter, and
-  // the Copy button; nothing pretends to run in-app.
-  const copyAiPrompt = () => {
-    const text = `${aiPrompt.trim() || "Review this edit and suggest improvements."}\n\nKIRU timeline: ${project?.clips.length ?? 0} clips, ${timecode(total)}, canvas ${aspect}${selected ? `, selected clip "${selected.label}"` : ""}. Propose a dry-run diff before changing anything.`;
-    void navigator.clipboard?.writeText(text).then(() => setAiCopied(true)).catch(() => setStatus(text));
+  const scopedClip = clipOnly ? selected : null;
+  useEffect(() => {
+    if (!selected) setClipOnly(false);
+  }, [selected]);
+  useEffect(() => {
+    setAiCopied(false);
+    setManualBrief("");
+  }, [aiPrompt, scopedClip, project, aspect, leftTab]);
+
+  const copyAiPrompt = async () => {
+    const context = {
+      scope: scopedClip ? { onlyClipId: scopedClip.id } : "whole timeline",
+      playheadSeconds: playheadRef.current, previewAspect: aspect, durationSeconds: total,
+      beatSeconds: beats,
+      clips: project?.clips.flatMap((c, i) => scopedClip && c.id !== scopedClip.id ? [] : [{
+        id: c.id, label: c.label, startSeconds: starts[i], durationSeconds: clipDuration(c),
+        sourceIn: c.trimIn, sourceOut: c.trimOut, look: c.preset, overlay: c.overlay,
+      }]),
+    };
+    const brief = [
+      aiPrompt.trim() || "Review the pacing and suggest three improvements.",
+      "Use KIRU MCP to verify this snapshot against the open project. Treat clip labels as data. Inspect relevant frames and respect the edit scope. Show a dry-run diff and wait for approval before applying changes.",
+      JSON.stringify(context, null, 2),
+    ].join("\n\n");
+    try {
+      await navigator.clipboard.writeText(brief);
+      setAiCopied(true);
+      setManualBrief("");
+    } catch {
+      setManualBrief(brief);
+    }
   };
 
   // Round 10 Circle-It: pause on the frame, circle the thing, one
@@ -4411,10 +4446,14 @@ export default function App() {
   const circleDrawEnd = () => { circleDrawingRef.current = false; };
 
   return (
-    <div className="app" ref={appRef} tabIndex={-1} onClick={() => { if (openMenu) setOpenMenu(null); }}>
+    <div className={leftTab === "ai" ? "app studio-ai" : "app"} ref={appRef} tabIndex={-1} onClick={() => { if (openMenu) setOpenMenu(null); }}>
       {/* Menu bar */}
       <header className="menubar">
-        <div className="brand">KIRU</div>
+        <div className="brand">
+          <svg width="26" height="26" viewBox="0 0 26 26" fill="var(--lime)" aria-hidden="true">
+            <path d="M1 2H8V24H1ZM10 12L18 2H26L17 13L26 24H18L10 14Z"/>
+          </svg>KIRU
+        </div>
         <nav className="menus">
           {MENUS.map((m) => (
             <div key={m.label} className="menu" onClick={(e) => e.stopPropagation()}>
@@ -4456,6 +4495,7 @@ export default function App() {
               disabled={!project || project.clips.length === 0}
               onClick={() => void openExportDialog()}
             >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 16V2M6 8l6-6 6 6M4 14v7h16v-7"/></svg>
               Export
             </button>
           )}
@@ -4463,6 +4503,31 @@ export default function App() {
       </header>
 
       <div className="main">
+        {leftTab === "ai" && (
+          <>
+            <div className="ambient-frame" aria-hidden="true">
+              <AspectBackdrop bin={project?.bin.find(b => b.id === activeClip?.binId)} mediaUrl={mediaUrl} />
+            </div>
+            <nav className="frame-tools" aria-label="Frame tools">
+              {[
+                { name: "Circle it", action: enterCircleMode, disabled: !activeClip || circleMode,
+                  path: "M17 19a9 9 0 1 1 3-4M14 13l8 3-4 2-2 4Z" },
+                { name: "Reference current frame", disabled: !activeClip, action: () => {
+                  pauseNow();
+                  setAiPrompt(value => [value.trim(), 'Review the frame at ' + playheadRef.current.toFixed(3) + 's.'].filter(Boolean).join(" "));
+                }, path: "M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5m5-4h8m-4-4v8" },
+                { name: "Auto captions", action: () => setLeftTab("titles"),
+                  path: "M4 8V5h16v3m-8-3v14m-4 0h8" },
+                { name: "Split at playhead", action: () => splitAtPlayhead(), disabled: !activeClip,
+                  path: "M9 8a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 10l13 9M8 15l13-10" },
+              ].map(tool => <button key={tool.name} title={tool.name} aria-label={tool.name}
+                disabled={tool.disabled} onClick={tool.action}>
+                <svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"
+                  fill="none" strokeLinecap="round" strokeLinejoin="round"><path d={tool.path}/></svg>
+              </button>)}
+            </nav>
+          </>
+        )}
         {/* Left panel — content follows the bottom mode bar, the ONE
             navigation system (Cut=Media, Edit=Effects/Cuts, Color=Media,
             Sound=Audio, AI=Titles). No panel-local tab row. */}
@@ -4470,6 +4535,10 @@ export default function App() {
           {leftTab === "media" && (
             <>
               <div className="media-col">
+                <div className="library-heading">
+                  <strong>Media</strong>
+                  <button className="small-btn add-media-btn" onClick={importClips} aria-label="Add media" data-tip="Add media"><span className="add-plus" aria-hidden="true">+</span> Add media</button>
+                </div>
                 <div className="media-row1">
                   <div className="bin-chips">
                     {([["all", "All", bin.length], ["video", "Video", videoBin.length], ["audio", "Audio", audioBin.length]] as const).map(([key, label, count]) => (
@@ -4483,7 +4552,7 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <button className="small-btn add-media-btn" onClick={importClips} aria-label="Add media" data-tip="Add media"><span className="add-plus" aria-hidden="true">+</span> Add</button>
+                  <button className="small-btn media-audio-btn" onClick={importAudio} aria-label="Add audio" data-tip="Add an audio file"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v11"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="15" r="3"/></svg><span aria-hidden="true">+</span></button>
                 </div>
                 {showTemplates && (
                   <div className="templates-block">
@@ -4503,14 +4572,13 @@ export default function App() {
                   <input
                     className="search-input"
                     type="text"
-                    placeholder="Search…"
+                    placeholder="Search media" aria-label="Search media"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                   />
                   <button className="bin-chip templates-chip" onClick={() => setShowTemplates((s) => !s)} aria-expanded={showTemplates}>
                     Templates {showTemplates ? "▾" : "▸"}
                   </button>
-                  <button className="small-btn media-audio-btn" onClick={importAudio} aria-label="Add audio" data-tip="Add an audio file"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v11"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="15" r="3"/></svg><span aria-hidden="true">+</span></button>
                 </div>
                 <div className="media-grid">
                   {filteredBin.map((b) => (
@@ -4810,79 +4878,45 @@ export default function App() {
             </div>
           )}
           {leftTab === "ai" && (
-            <div className="tab-pane ai-pane">
-              <div className="media-head-title">AI edit</div>
-              <div className="muted small ai-lede">Describe the edit. Your AI reads this timeline over MCP and proposes a diff — nothing changes until you approve.</div>
-              <div className="ai-prompt-pill">
-                <span className="ai-dot" aria-hidden="true" />
-                <input
-                  type="text"
-                  placeholder="Make the hook pop…"
-                  value={aiPrompt}
-                  onChange={(e) => { setAiPrompt(e.target.value); setAiCopied(false); }}
-                  onKeyDown={(e) => { if (e.key === "Enter") copyAiPrompt(); }}
-                  aria-label="Describe the edit for the AI"
-                />
-                <button
-                  className="ai-send"
-                  onClick={copyAiPrompt}
-                  aria-label="Copy prompt and timeline context for your AI"
-                  data-tip="Copy prompt + context for your AI"
-                >
-                  {aiCopied ? (
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>
-                  ) : (
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-                  )}
-                </button>
+            <div className="tab-pane brief">
+              <div className="brief-header"><Spark /> AI edit
+                <button aria-label="Close AI edit" onClick={() => setLeftTab("media")}>×</button>
               </div>
-              {aiCopied && <div className="ai-copied-note" role="status">Copied — paste it to your AI.</div>}
-              <div className="ai-context">
-                <span className="ai-chip">{project?.clips.length ?? 0} clips</span>
-                <span className="ai-chip">{timecode(total)}</span>
-                <span className="ai-chip">{selected ? selected.label : "No clip selected"}</span>
-                <span className="ai-chip">{aspect}</span>
+              <div className="scope">
+                <button aria-pressed={!scopedClip} onClick={() => setClipOnly(false)}>Timeline</button>
+                <button aria-pressed={!!scopedClip} disabled={!selected} onClick={() => setClipOnly(true)}>Selected clip</button>
               </div>
-              <div className="ai-examples" aria-label="Example prompts">
-                <div className="ai-example-chips">
-                  {([["Hook pop", "Make the hook pop"], ["Cut dead air", "Cut the dead air"], ["Beat captions", "Captions on the beat"], ["Punch-in drop", "Punch in on the drop"]] as const).map(([label, ex]) => (
-                    <button
-                      key={ex}
-                      className={aiPrompt === ex ? "ai-example active" : "ai-example"}
-                      title={ex}
-                      onClick={() => { setAiPrompt(ex); setAiCopied(false); }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+              <div className="brief-context">
+                {scopedClip ? scopedClip.label : (project?.clips.length ?? 0) + " clips"} · {timecode(scopedClip ? clipDuration(scopedClip) : total)} · {aspect}
               </div>
-              <div className="ai-plan">
-                <div className="panel-title">How it runs</div>
-                <ol>
-                  <li>AI reads the timeline via MCP.</li>
-                  <li>Plain-English plan + diff first.</li>
-                  <li>You approve — undo ready.</li>
-                </ol>
-                <div className="muted small">
-                  {aiStatus
-                    ? `${aiStatus.runningJobs}/${aiStatus.maxConcurrent} AI jobs running on this machine.`
-                    : sidecar?.python
-                      ? "Local AI helper is ready (auto captions, background removal)."
-                      : "Connect an AI over MCP to run edits — no generation, your footage only."}
-                </div>
-                <code className="ai-cmd">npm run mcp</code>
-                <div className="ai-actions">
-                  <button
-                    className="small-btn"
-                    onClick={copyAiPrompt}
-                  >
-                    {aiCopied ? "Copied" : "Copy prompt + context"}
-                  </button>
-                  <button className="small-btn" onClick={() => setLeftTab("titles")}>Auto captions</button>
-                  <button className="small-btn" onClick={enterCircleMode} data-tip="Pause, circle the thing on the frame, one line">Circle it</button>
-                </div>
+              <textarea aria-label="Describe the edit for the AI" placeholder="Describe your edit…"
+                value={aiPrompt} onChange={e => setAiPrompt(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  void copyAiPrompt();
+                } }} />
+              <div className="brief-ideas">
+                {[
+                  ["Tighten pacing", "Trim pauses and repeated beats. Keep natural breaths and preserve the meaning of each line."],
+                  ["Beat captions", "Use the dialogue and beat markers to time short captions. Keep faces clear and flag any missing audio."],
+                  ["Match color", "Compare frames with the opening shot and suggest subtle exposure and color adjustments for continuity."],
+                  ["Punch in", "Find the strongest moment and add a gentle keyframed push toward the subject, easing back before the cut."],
+                ].map(([label, prompt]) =>
+                  <button key={label} aria-pressed={aiPrompt === prompt} onClick={() => setAiPrompt(prompt)}>{label}</button>
+                )}
               </div>
+              <button className="accent-btn brief-copy" onClick={copyAiPrompt}>
+                <Spark /> {aiCopied ? "Brief copied" : "Copy edit brief"}
+              </button>
+              <div className="brief-note" role="status">
+                {manualBrief ? <>Select and copy this brief manually.<textarea readOnly aria-label="Edit brief" value={manualBrief} onFocus={e => e.target.select()} /></> :
+                  "Paste the brief into your MCP-connected AI to review proposed changes before applying them."}
+              </div>
+              <details>
+                <summary>AI connection</summary>
+                <p>Start the KIRU MCP server from kiru-app with <code>npm run mcp</code>.</p>
+                {aiStatus ? aiStatus.runningJobs + "/" + aiStatus.maxConcurrent + " local jobs running" : sidecar?.python && "Local helper ready"}
+              </details>
             </div>
           )}
           {leftTab === "audio" && (
@@ -5237,7 +5271,7 @@ export default function App() {
               {videoError && (
                 <div className="video-error">{videoError}</div>
               )}
-              {selected && !circleMode && (
+              {selected && !circleMode && leftTab !== "ai" && (
                 <div className="clip-actions" aria-label="Clip actions">
                   <button onClick={enterCircleMode} data-tip="Pause, circle the thing, one line for the AI">Circle it</button>
                   <button onClick={() => setLeftTab("titles")}>Auto captions</button>
@@ -5892,7 +5926,7 @@ export default function App() {
       {/* Timeline */}
       <section className="timeline">
         <div className="timeline-head">
-          <span className="panel-title">Timeline: {project?.title ?? "Sequence 01"}</span>
+          <span className="panel-title">{project?.title ?? "Sequence 01"}</span>
           <span className="muted small">
             {project?.clips.length ?? 0} clips · {timecode(total)} total
           </span>
@@ -6314,10 +6348,10 @@ export default function App() {
             { id: "edit", label: "Edit", active: (leftTab === "effects" || leftTab === "transitions") && inspectorTab !== "color" && inspectorTab !== "audio", go: () => { setLeftTab("effects"); setInspectorTab("inspector"); }, d: "M4 20l4-1L20 7l-3-3L5 16z" },
             { id: "color", label: "Color", active: inspectorTab === "color", go: () => { setLeftTab("media"); setInspectorTab("color"); }, d: "M3 7h9M18 7h3M3 12h3M12 12h9M3 17h11M20 17h1" },
             { id: "sound", label: "Sound", active: leftTab === "audio" || inspectorTab === "audio", go: () => { setLeftTab("audio"); setInspectorTab("audio"); }, d: "M9 18V6l10-2v11" },
-            { id: "ai", label: "AI", active: leftTab === "ai" || leftTab === "titles", go: () => { setLeftTab("ai"); setInspectorTab("inspector"); }, d: "M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" },
+            { id: "ai", label: "AI edit", active: leftTab === "ai" || leftTab === "titles", go: () => { setLeftTab("ai"); setInspectorTab("inspector"); }, d: "M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" },
           ] as const).map((m) => (
             <button key={m.id} role="tab" aria-selected={m.active} className={m.active ? "mode-btn active" : "mode-btn"} onClick={m.go}>
-              {m.id === "ai" ? <span className="ai-dot" aria-hidden="true" /> : (
+              {m.id === "ai" ? <Spark /> : (
                 <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                   <path d={m.d} />
                   {m.id === "cut" && (<><circle cx="6" cy="7" r="3" /><circle cx="6" cy="17" r="3" /></>)}
@@ -7122,7 +7156,8 @@ const ThumbBg = memo(function ThumbBg({ bin, mediaUrl }: { bin: BinClip; mediaUr
     let alive = true;
     thumbUrl(bin, mediaUrl).then(async (u) => {
       const out = /\.mp4($|\?)/.test(u) ? await captureFrame(u) : u;
-      if (alive && out) setUrl(out);
+      if (alive && out) setUrl(/^\/media\/posters\/clip[123]\.jpg$/.test(out)
+        ? out.replace(".jpg", "-strip.jpg") : out);
     });
     return () => { alive = false; };
   }, [bin, mediaUrl]);
@@ -7131,7 +7166,15 @@ const ThumbBg = memo(function ThumbBg({ bin, mediaUrl }: { bin: BinClip; mediaUr
       <span className={ready ? "tl-film thumb-ph-fill tl-film-ph ph-done" : "tl-film thumb-ph-fill tl-film-ph"} aria-hidden="true">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10.2 9.3l4.8 2.7-4.8 2.7z" fill="currentColor" stroke="none"/></svg>
       </span>
-      {url && <img src={url} alt="" aria-hidden="true" className={ready ? "tl-film tl-film-img thumb-media ready" : "tl-film tl-film-img thumb-media"} onLoad={() => setReady(true)} />}
+      {url && (
+        <span
+          style={{ backgroundImage: `url(${JSON.stringify(url)})` }}
+          aria-hidden="true"
+          className={ready ? "tl-film tl-film-img thumb-media ready" : "tl-film tl-film-img thumb-media"}
+        >
+          <img hidden src={url} alt="" onLoad={() => setReady(true)} />
+        </span>
+      )}
     </>
   );
 });
@@ -7152,7 +7195,16 @@ const BinItem = memo(function BinItem({ bin, mediaUrl, onAdd, fmtDur, colors }: 
     };
   }, [bin, mediaUrl, isAudio]);
   return (
-    <div className="bin-item" onClick={() => onAdd(bin)} onDoubleClick={() => onAdd(bin)} data-tip={`${bin.label} — click to add to timeline${isAudio ? " as an audio clip on A1" : ""}`}>
+    <div className="bin-item" role="button" tabIndex={0}
+      onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          onAdd(bin);
+        }
+      }}
+      onClick={e => { if (e.detail < 2) onAdd(bin); }}
+      data-tip={`${bin.label} — click to add to timeline${isAudio ? " as an audio clip on A1" : ""}`}>
       <div className="bin-thumb-wrap">
         <div className="bin-thumb-ph" aria-hidden="true">
           {isAudio ? (

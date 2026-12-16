@@ -1338,8 +1338,6 @@ input[type="range"] { accent-color: var(--lime); }
 .apple-slider::-moz-range-thumb { width: 15px; height: 15px; border-radius: 50%; background: #fff; border: 2px solid var(--lime); }
 
 /* P1 Bottom bar: consistent icons, History pill, no orphan */
-.ai-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
-.mode-btn.active .ai-dot { background: var(--lime-ink); }
 .mode-history-pill {
   padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
   color: rgba(255,255,255,0.6); background: rgba(255,255,255,0.05); border: 1px solid var(--hairline);
@@ -1678,39 +1676,6 @@ input[type="range"] { accent-color: var(--lime); }
 /* Motion lane label fits head */
 .kf-lane-name { display: block; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kf-lane-name .tl-track-code { display: block; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 0; }
-/* AI panel (ref3 prompt pill) */
-.ai-pane .media-head-title { font-size: 16px; }
-.ai-lede { margin: 6px 0 12px; line-height: 1.45; }
-.ai-prompt-pill {
-  display: flex; align-items: center; gap: 9px;
-  padding: 5px 6px 5px 14px; border-radius: 999px;
-  background: rgba(255,255,255,0.07); border: 1px solid rgba(198,242,78,0.45);
-  box-shadow: 0 0 0 3px rgba(198,242,78,0.10);
-}
-.ai-prompt-pill .ai-dot { background: var(--lime); }
-.ai-prompt-pill input {
-  flex: 1; min-width: 0; background: transparent; border: none; padding: 7px 0;
-  color: #fff; font-size: 13px;
-}
-.ai-prompt-pill input:focus { outline: none; }
-.ai-prompt-pill input::placeholder { color: rgba(255,255,255,0.45); }
-.ai-context { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; }
-.ai-chip {
-  padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-  color: rgba(255,255,255,0.78); background: rgba(255,255,255,0.06); border: 1px solid var(--hairline);
-  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.ai-plan {
-  padding: 12px; border-radius: 16px;
-  background: rgba(255,255,255,0.045); border: 1px solid var(--hairline);
-}
-.ai-plan ol { margin: 8px 0 10px; padding-left: 18px; line-height: 1.55; font-size: 12.5px; color: rgba(255,255,255,0.85); }
-.ai-cmd {
-  display: block; margin-top: 10px; padding: 7px 10px; border-radius: 9px;
-  background: rgba(0,0,0,0.45); color: var(--lime-soft);
-  font-family: ui-monospace, monospace; font-size: 12px;
-}
-.ai-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 /* 1280 / short windows: collapse-first, compact, labels fit */
 @media (max-height: 860px) {
   .timeline { flex-basis: 196px; }
@@ -1805,19 +1770,8 @@ input[type="range"] { accent-color: var(--lime); }
 .color-pane .slider-field { margin-top: 9px; margin-bottom: 9px; }
 .look-card { margin-top: auto; padding: 12px; }
 .look-row { padding: 5px 0; }
-/* AI prompt send affordance */
-.ai-send {
-  flex: 0 0 auto; width: 30px; height: 30px; border-radius: 999px;
-  display: grid; place-items: center; border: none; cursor: pointer;
-  background: var(--lime); color: #141a0c;
-  transition: transform 0.18s var(--spring), background 0.18s ease;
-}
-.ai-send:hover { transform: scale(1.06); }
-.ai-send:active { transform: scale(0.96); }
-.ai-copied-note { margin-top: 8px; font-size: 12px; font-weight: 600; color: var(--lime-soft); }
-.ai-plan ol { line-height: 1.45; }
-/* Small windows: minor ruler labels hide, caption field fits */
-@media (max-width: 1350px) {
+/* Narrow windows: hide intermediate timestamps. */
+@media (max-width: 1050px) {
   .ruler-label-minor { display: none; }
 }
 @media (max-height: 860px) {
@@ -1847,10 +1801,6 @@ input[type="range"] { accent-color: var(--lime); }
 .color-pane { min-height: calc(100% - 74px); }
 .color-pane .slider-field { margin-top: 12px; margin-bottom: 12px; }
 .look-card .look-row { padding: 6px 0; }
-/* AI pane: distribute groups over full height, no bottom void */
-.ai-pane { display: flex; flex-direction: column; height: calc(100% - 20px); justify-content: space-between; }
-.ai-pane .ai-lede { margin-bottom: 0; }
-.ai-context { margin: 0; }
 @media (max-height: 860px) {
   .bin-thumb-wrap { aspect-ratio: 16 / 11.5; }
   .inspector .slider-field { margin-top: 4px; margin-bottom: 4px; }
@@ -1860,7 +1810,6 @@ input[type="range"] { accent-color: var(--lime); }
 }
 
 /* R9e pass 3 */
-.ai-pane { height: 100%; }
 .bin-thumb-wrap { aspect-ratio: 16 / 14; }
 @media (max-height: 860px) {
   .bin-thumb-wrap { aspect-ratio: 16 / 11.5; }
@@ -1879,18 +1828,13 @@ input[type="range"] { accent-color: var(--lime); }
 }
 
 /* R9e pass 5 */
-.ai-pane { flex: 1; min-height: 0; }
 .field-row select { padding: 4px 2px; font-size: 11.5px; }
 
 /* R9e pass 6 */
-.ai-pane { height: auto; box-sizing: border-box; }
 .field-row .field { flex: 0.85; }
 .field-row .field:last-child { flex: 1.5; }
 
 /* R9e pass 7 */
-.ai-pane { justify-content: flex-start; padding-bottom: 14px; }
-.ai-plan { margin-top: auto; }
-.ai-context { margin: 12px 0; }
 .field-row .field { flex: 1; }
 .field-row .field:last-child { flex: 1.35; }
 .field-row input { padding: 4px 3px; text-align: center; width: 100%; box-sizing: border-box; }
@@ -1952,17 +1896,6 @@ input[type="range"] { accent-color: var(--lime); }
 .color-filter-dot { width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.25); }
 .look-card { margin-top: 14px; }
 
-/* AI panel: example chips fill the mid void, plan stays anchored */
-.ai-examples { margin-top: 16px; }
-.ai-examples .panel-title { margin-bottom: 8px; }
-.ai-example-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.ai-example {
-  padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
-  color: rgba(255,255,255,0.82); background: rgba(255,255,255,0.05);
-  border: 1px solid var(--hairline); cursor: pointer; text-align: left;
-}
-.ai-example:hover { background: rgba(255,255,255,0.1); }
-.ai-example.active { color: #fff; box-shadow: inset 0 0 0 1.5px var(--lime); }
 
 /* Ruler labels: backing so ticks/cut marks never strike through */
 .ruler-label {
@@ -1997,9 +1930,6 @@ input[type="range"] { accent-color: var(--lime); }
 
 /* R9f pass 3 — footnote starts below fold; AI examples compact 2x2 */
 .motion-body .insp-footnote { margin-top: 12px; }
-.ai-examples { margin-top: 12px; }
-.ai-example-chips { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.ai-example { text-align: center; padding: 6px 6px; font-size: 11.5px; white-space: nowrap; }
 
 /* R9f pass 4 — screenshot defects: search/kf-pos/1280 clipping */
 .kf-pos { flex: 0 0 auto; overflow: visible; }
@@ -2007,8 +1937,6 @@ input[type="range"] { accent-color: var(--lime); }
 .media-audio-btn { display: inline-flex; align-items: center; gap: 2px; padding: 5px 8px; }
 .search-row .search-input { min-width: 0; }
 .bin-thumb-wrap { aspect-ratio: 16 / 16.5; }
-.ai-plan { padding: 11px 12px; }
-.ai-plan ol { margin: 6px 0 8px; }
 .color-filters { margin-top: 10px; }
 .look-card .look-row { padding: 4px 0; }
 @media (max-width: 1350px) {
