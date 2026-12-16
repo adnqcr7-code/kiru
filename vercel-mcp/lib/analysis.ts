@@ -271,6 +271,9 @@ export function editingEvidence(cues: Cue[], storyboard?: ReturnType<typeof norm
     narrativeContinuity,
     dialogueShotSync,
     visualContinuity,
+    hookAudit: hookAudit(cues, audio, storyboard),
+    pacing: pacingAudit(cues, Math.max(0, ...cues.map((c) => c.endSec),
+      ...((storyboard?.shots ?? []) as JsonObject[]).map((sh) => Number(sh.endSec) || 0)), storyboard),
     audioEvidence: audio ? {
       silenceGapCount: audio.silenceGaps.length,
       loudPeakCount: audio.loudPeaks.length,
@@ -476,7 +479,7 @@ export function normalizeAudioSignals(input: unknown) {
 }
 
 export function understandingBundle(args: JsonObject, project: JsonObject) {
-  const detail = args.detail ?? "standard";
+  const detail = args.detail ?? "summary"; // summary-by-default: token efficiency is defining
   if (!["summary", "standard", "full"].includes(detail)) throw new KiruError("detail must be summary, standard, or full.");
   const responseMode = args.responseMode ?? (detail === "full" ? "full" : "compact");
   if (!["compact", "full"].includes(responseMode)) throw new KiruError("responseMode must be compact or full.");
@@ -520,6 +523,8 @@ export function understandingBundle(args: JsonObject, project: JsonObject) {
           kind: evidence.kind,
           opening: evidence.opening,
           ending: evidence.ending,
+          hookAudit: evidence.hookAudit,
+          pacing: evidence.pacing,
           repeatedInformation: evidence.repeatedInformation,
           unnecessaryPauseCandidates: evidence.unnecessaryPauseCandidates.slice(0, 20),
           unknowns: evidence.unknowns,
@@ -622,7 +627,17 @@ export function suggestHighlights(args: JsonObject, project: JsonObject) {
   return {
     highlights: candidates.slice(0, maxItems),
     method: "Deterministic supplied-transcript hook + supplied loudness + shot/clip boundary scoring; no semantic model and no media analysis.",
-    evidence: editingEvidence(cues, storyboard, audio),
+    evidence: (() => {
+      const full = editingEvidence(cues, storyboard, audio);
+      return args.responseMode === "full" ? full : {
+        kind: full.kind, hookAudit: full.hookAudit, pacing: full.pacing,
+        opening: full.opening, ending: full.ending, unknowns: full.unknowns,
+        note: "Compact evidence; responseMode=full for hook-payoff/continuity detail.",
+      };
+    })(),
+    punchInPlan: candidates.length
+      ? punchInPlan(project, candidates[0].startSec, 118,
+          "Punch-in on top highlight start") : null,
     transcriptSource: cues.length ? "supplied-or-project-captions" : "none",
   };
 }
@@ -717,6 +732,14 @@ export function suggestBeatCuts(args: JsonObject, project: JsonObject) {
     operations: accentOperations,
   } : null;
 
+  const chained = (mode === "cuts" || mode === "both")
+    ? beatCutPlanOps(project, cutSuggestions.map((c) => ({ clipId: c.clipId, timeSec: c.timeSec })))
+    : { operations: [], skippedBeats: [] };
+  const cutPlan = chained.operations.length ? {
+    title: "Beat-locked cuts",
+    rationale: "Speech-checked splits chained with explicit ids so offsets stay correct after each split.",
+    operations: chained.operations,
+  } : null;
   return {
     mode,
     beatMarkersSec: beats,
@@ -726,9 +749,12 @@ export function suggestBeatCuts(args: JsonObject, project: JsonObject) {
     // not genuine cuts. New callers should use accentPlan/cutSuggestions.
     plan: accentPlan,
     cutSuggestions,
+    cutPlan,
+    skippedBeats: chained.skippedBeats,
+    cutPlanDryRun: cutPlan ? applyEditPlan(project, cutPlan, args.responseMode ?? "compact").info : null,
     dryRun: accentPlan ? applyEditPlan(project, accentPlan, args.responseMode ?? "compact").info : null,
     note: beats.length
-      ? "Beat accents preserve existing timing. Genuine beat-cut suggestions are speech-checked and returned individually; no cut is forced through speech."
+      ? "Beat accents preserve existing timing. cutPlan chains speech-checked beat splits into one applyable plan; no cut is forced through speech."
       : "No beat markers were supplied, so no beat plan was invented. Supply audioSignals.beatMarkersSec or use local KIRU audio analysis.",
   };
 }
@@ -736,45 +762,37 @@ export function suggestBeatCuts(args: JsonObject, project: JsonObject) {
 export function tightenPausesPlan(args: JsonObject, project: JsonObject) {
   const minPause = args.minPauseSec ?? 0.7;
   const padding = args.paddingSec ?? 0.18;
+  const targetGap = args.targetGapSec ?? null;
+  const removeFillers = args.removeFillers ?? false;
   if (!isNumber(minPause) || minPause < 0.2 || minPause > 10) throw new KiruError("minPauseSec must be from 0.2 to 10.");
   if (!isNumber(padding) || padding < 0 || padding > 2) throw new KiruError("paddingSec must be from 0 to 2.");
+  if (targetGap !== null && (!isNumber(targetGap) || targetGap < 0 || targetGap > 2)) throw new KiruError("targetGapSec must be from 0 to 2.");
+  if (typeof removeFillers !== "boolean") throw new KiruError("removeFillers must be true or false.");
   const { cues, source } = normalizeTranscript(args.transcript, project);
-  if (cues.length < 2) throw new KiruError("Tighten pauses needs at least two timed transcript cues. Supply transcript cues or project captions; remote KIRU does not transcribe.");
+  if (cues.length < 2) return { removedPauses: [], plan: null, safe: true, transcriptSource: source, note: "Fewer than two timed cues; nothing to tighten." };
   const total = timelineGeometry(project).total;
-  const keep: [number, number][] = [];
-  const removed: JsonObject[] = [];
-  let currentStart = Math.max(0, cues[0].startSec - padding);
-  let currentEnd = Math.min(total, cues[0].endSec + padding);
-  for (let i = 1; i < cues.length; i++) {
-    const gap = cues[i].startSec - cues[i - 1].endSec;
-    if (gap >= minPause) {
-      keep.push([currentStart, currentEnd]);
-      removed.push({
-        startSec: round3(cues[i - 1].endSec + padding), endSec: round3(cues[i].startSec - padding),
-        durationSec: round3(gap - 2 * padding), after: cues[i - 1].text, before: cues[i].text,
-      });
-      currentStart = Math.max(0, cues[i].startSec - padding);
-    }
-    currentEnd = Math.min(total, cues[i].endSec + padding);
-  }
-  keep.push([currentStart, currentEnd]);
-  if (!removed.length) return { removedPauses: [], plan: null, safe: true, transcriptSource: source, note: `No transcript pause reached ${minPause.toFixed(2)}s.` };
+  const audio = normalizeAudioSignals(args.audioSignals);
+  const dead = deadAirRanges(cues, {
+    totalSec: total, minPause, padding, targetGap, removeFillers,
+    silenceGaps: args.audioSignals ? audio.silenceGaps : null,
+  });
+  if (!dead.removed.length) return { removedPauses: [], plan: null, safe: true, transcriptSource: source, note: `No pause reached ${minPause.toFixed(2)}s${removeFillers ? " and no cuttable filler found" : ""}.` };
   if ((project.audioClips as JsonObject[]).length && (project.clips as JsonObject[]).length) {
     return {
-      removedPauses: removed, plan: null, safe: false, transcriptSource: source,
+      removedPauses: dead.removed, plan: null, safe: false, transcriptSource: source,
       warning: "Separate A1 audio exists over video. Removing internal pauses from only one track would desync picture and voice, so no unsafe plan was built.",
     };
   }
-  const ranges = keep.flatMap(([start, end]) => timelineRangeToSelect(project, start, end));
+  const ranges = dead.keepRangesSec.flatMap((r) => timelineRangeToSelect(project, r.startSec, r.endSec));
   if (!ranges.length) throw new KiruError("No keep-ranges could be mapped onto video clips. Check transcript times against the timeline.");
   const plan = {
     title: "Tighten pauses",
-    rationale: `Remove ${removed.length} transcript pauses >= ${minPause.toFixed(2)}s, keeping ${padding.toFixed(2)}s padding.`,
-    operations: [{ op: "select_ranges", ranges, clearAudio: false, reason: "Keep speech ranges; remove measured pauses." }],
+    rationale: `Shorten ${dead.removed.length} dead-air/filler ranges (${dead.removedSec}s removed)${targetGap !== null ? `, gaps shortened to ${targetGap}s` : `, keeping ${padding.toFixed(2)}s padding`}.`,
+    operations: [{ op: "select_ranges", ranges, clearAudio: false, reason: "Keep speech ranges; remove measured dead air." }],
   };
   return {
-    removedPauses: removed,
-    keepRangesSec: keep.map(([startSec, endSec]) => ({ startSec: round3(startSec), endSec: round3(endSec) })),
+    removedPauses: dead.removed, removedSec: dead.removedSec,
+    keepRangesSec: dead.keepRangesSec, fillerTimingNote: dead.fillerTimingNote,
     plan, safe: true, transcriptSource: source,
     dryRun: applyEditPlan(project, plan, args.responseMode ?? "compact").info,
   };
@@ -1199,4 +1217,232 @@ export function visionContactSheet(args: JsonObject) {
   if (includeSvg) result.svg = svg;
   if (includeSvgBase64) result.svgBase64 = svgBase64;
   return result;
+}
+
+
+// ---------------------------------------------------------------------------
+// Round 9 techniques (deterministic, measured-signal only) — mirror of
+// kiru-app/mcp/kiru_ai_analysis.py so local/remote agree.
+// ---------------------------------------------------------------------------
+
+const PURE_FILLERS = new Set(["um", "uh", "er", "erm", "hmm", "mm", "uhh", "umm"]);
+const HOOK_WORD_SET = new Set(["why", "how", "never", "always", "secret", "mistake",
+  "wrong", "stop", "wait", "look", "listen", "imagine", "but", "because",
+  "finally", "first", "best", "worst", "free", "new", "real", "truth"]);
+const cleanWord = (w: string) => w.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+export function hookAudit(cues: Cue[], audio?: ReturnType<typeof normalizeAudioSignals>,
+  storyboard?: ReturnType<typeof normalizeStoryboard>) {
+  const windowSec = 3;
+  const opening = cues.filter((c) => c.startSec < windowSec);
+  const firstStart = cues.length ? cues[0].startSec : null;
+  const speechSec = opening.reduce((sum, c) =>
+    sum + Math.max(0, Math.min(c.endSec, windowSec) - Math.max(c.startSec, 0)), 0);
+  const words = opening.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
+  const text = opening.map((c) => c.text).join(" ");
+  const clean = new Set(text.split(/\s+/).map(cleanWord));
+  const hasQuestion = text.includes("?");
+  const hasNumber = /\d/.test(text);
+  const hookWords = [...clean].filter((w) => HOOK_WORD_SET.has(w)).sort();
+  const peaks = (audio?.loudPeaks ?? []).filter((p: JsonObject) => p.timeSec < windowSec);
+  const shots = (storyboard?.shots ?? []) as JsonObject[];
+  const cutInWindow = shots.some((s) => s.startSec > 0.1 && s.startSec < windowSec);
+  const motion = shots.filter((s) => s.startSec < windowSec && s.motionAmount !== null && s.motionAmount !== undefined)
+    .map((s) => Number(s.motionAmount));
+  const components = {
+    startsFast: firstStart !== null && firstStart <= 0.5 ? 25
+      : firstStart !== null && firstStart <= 1.5 ? 12 : 0,
+    speechDensity: cues.length ? Math.round(20 * Math.min(1, speechSec / windowSec)) : 0,
+    hookLanguage: (hasQuestion ? 15 : 0) + (hookWords.length ? 10 : 0) + (hasNumber ? 10 : 0),
+    energyPeak: peaks.length ? 10 : 0,
+    visualChange: cutInWindow ? 10 : motion.length && Math.max(...motion) >= 0.05 ? 5 : 0,
+  };
+  const fixes: JsonObject[] = [];
+  if (firstStart !== null && firstStart > 0.5) fixes.push({
+    fix: "trim-lead-in", deadAirSec: round3(firstStart),
+    suggestedStartSec: round3(Math.max(0, firstStart - 0.1)),
+    reason: `First speech at ${firstStart.toFixed(2)}s; viewers decide before it starts.`,
+  });
+  if (cues.length && !hasQuestion && !hookWords.length && !hasNumber) fixes.push({
+    fix: "hook-language", reason: "No question/number/hook word in first 3s (lexical signal only).",
+  });
+  if (cues.length && speechSec / windowSec < 0.4) fixes.push({
+    fix: "tighten-opening", reason: `Only ${speechSec.toFixed(1)}s of speech in first 3s.`,
+  });
+  return {
+    windowSec, firstSpeechSec: firstStart === null ? null : round3(firstStart),
+    wordsInWindow: words,
+    speechCoverage: cues.length ? round3(speechSec / windowSec) : null,
+    hasQuestion, hasNumber, hookWords,
+    loudPeaksInWindow: peaks.length, shotCutInWindow: cutInWindow,
+    maxMotionInWindow: motion.length ? round3(Math.max(...motion)) : null,
+    scoreComponents: components,
+    heuristicScore: Math.min(100, Object.values(components).reduce((a, b) => a + b, 0)),
+    scoreMeaning: "transparent measured-signal ranking only; not a view/quality prediction",
+    fixes,
+  };
+}
+
+export function pacingAudit(cues: Cue[], durationSec: number,
+  storyboard?: ReturnType<typeof normalizeStoryboard>) {
+  const totalWords = cues.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
+  const speechSec = cues.reduce((s, c) => s + (c.endSec - c.startSec), 0);
+  const gaps = cues.slice(1).map((c, i) => c.startSec - cues[i].endSec);
+  const pauseSec = gaps.filter((g) => g > 0).reduce((a, b) => a + b, 0);
+  const windows: JsonObject[] = [];
+  if (durationSec > 0 && cues.length) {
+    for (let start = 0; start < Math.floor(durationSec); start += 10) {
+      const w = cues.filter((c) => c.startSec >= start && c.startSec < start + 10)
+        .reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
+      windows.push({ startSec: start, wordsPerMin: round3(w * 6) });
+    }
+  }
+  const violations: JsonObject[] = [];
+  for (const cue of cues) {
+    const dur = Math.max(0.01, cue.endSec - cue.startSec);
+    const cps = cue.text.length / dur;
+    if (cps > 20 || dur < 0.8) violations.push({
+      cueId: cue.cueId, startSec: cue.startSec, charsPerSec: round3(cps),
+      durationSec: round3(dur), issue: cps > 20 ? "too-fast-to-read" : "flashes-by",
+    });
+  }
+  const shots = (storyboard?.shots ?? []) as JsonObject[];
+  return {
+    durationSec: round3(durationSec),
+    wordsPerMin: durationSec ? round3(totalWords / durationSec * 60) : null,
+    speechRatio: durationSec ? round3(speechSec / durationSec) : null,
+    pauseRatio: durationSec ? round3(pauseSec / durationSec) : null,
+    longestPauseSec: gaps.length ? round3(Math.max(...gaps)) : null,
+    pausesOver0_7s: gaps.filter((g) => g >= 0.7).length,
+    wordsPerMinBy10s: windows.slice(0, 36),
+    cutsPerMin: durationSec && shots.length
+      ? round3(Math.max(0, shots.length - 1) / durationSec * 60) : null,
+    captionReadability: {
+      violations: violations.slice(0, 20), violationCount: violations.length,
+      standard: "20 chars/sec max, 0.8s min cue (broadcast caption guidance)",
+    },
+    evidenceType: "measured-transcript-and-shot-metadata",
+  };
+}
+
+export function deadAirRanges(cues: Cue[], opts: {
+  totalSec: number; minPause?: number; padding?: number;
+  targetGap?: number | null; removeFillers?: boolean;
+  silenceGaps?: { startSec: number; endSec: number }[] | null;
+}) {
+  const minPause = opts.minPause ?? 0.7, padding = opts.padding ?? 0.18;
+  const removals: JsonObject[] = [];
+  for (let i = 1; i < cues.length; i++) {
+    const prev = cues[i - 1], cue = cues[i];
+    const gap = cue.startSec - prev.endSec;
+    if (gap < minPause) continue;
+    const keepEach = opts.targetGap !== null && opts.targetGap !== undefined
+      ? opts.targetGap / 2 : padding;
+    const start = prev.endSec + keepEach, end = cue.startSec - keepEach;
+    if (end <= start) continue;
+    removals.push({
+      startSec: round3(start), endSec: round3(end), durationSec: round3(end - start),
+      kind: "pause", gapSec: round3(gap), after: prev.text, before: cue.text,
+      audioSilenceConfirmed: opts.silenceGaps
+        ? opts.silenceGaps.some((g) => g.startSec < end && g.endSec > start) : null,
+    });
+  }
+  const fillerCuts: JsonObject[] = [];
+  if (opts.removeFillers) {
+    for (const cue of cues) {
+      if (cue.words?.length) {
+        for (const word of cue.words) {
+          if (PURE_FILLERS.has(cleanWord(word.text))) fillerCuts.push({
+            startSec: round3(word.startSec), endSec: round3(word.endSec),
+            durationSec: round3(word.endSec - word.startSec),
+            kind: "filler", word: word.text, timingSource: "word-timestamps",
+          });
+        }
+      } else if (PURE_FILLERS.has(cleanWord(cue.text))) {
+        fillerCuts.push({
+          startSec: round3(cue.startSec), endSec: round3(cue.endSec),
+          durationSec: round3(cue.endSec - cue.startSec),
+          kind: "filler", word: cue.text, timingSource: "whole-cue",
+        });
+      }
+    }
+  }
+  const allCuts = [...removals, ...fillerCuts].sort((a, b) => a.startSec - b.startSec);
+  const merged: [number, number][] = [];
+  for (const cut of allCuts) {
+    if (merged.length && cut.startSec <= merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], cut.endSec);
+    } else merged.push([cut.startSec, cut.endSec]);
+  }
+  const spanStart = cues.length ? Math.max(0, cues[0].startSec - padding) : 0;
+  const keep: [number, number][] = [];
+  let cursor = spanStart;
+  for (const [start, end] of merged) {
+    if (start > cursor) keep.push([cursor, Math.min(start, opts.totalSec)]);
+    cursor = Math.max(cursor, end);
+  }
+  if (cursor < opts.totalSec) keep.push([cursor, opts.totalSec]);
+  const keepRanges = keep
+    .filter(([a, b]) => b - a >= 0.25 || cues.some((c) => c.endSec > a && c.startSec < b))
+    .map(([a, b]) => ({ startSec: round3(a), endSec: round3(b) }));
+  return {
+    removed: allCuts, keepRangesSec: keepRanges,
+    removedSec: round3(merged.reduce((s, [a, b]) => s + (b - a), 0)),
+    fillerTimingNote: opts.removeFillers
+      ? "Fillers cut only from word timestamps or whole-cue fillers; embedded fillers without word timings are reported by signals, not cut."
+      : null,
+  };
+}
+
+export function beatCutPlanOps(project: JsonObject,
+  safeBeats: { clipId: string; timeSec: number }[], minFragmentSec = 0.4) {
+  const geom = timelineGeometry(project);
+  const byClip = new Map<string, number[]>();
+  for (const row of safeBeats) {
+    byClip.set(row.clipId, [...(byClip.get(row.clipId) ?? []), row.timeSec]);
+  }
+  const operations: JsonObject[] = [];
+  const skippedBeats: JsonObject[] = [];
+  (project.clips as JsonObject[]).forEach((clip, index) => {
+    const beats = (byClip.get(String(clip.id)) ?? []).sort((a, b) => a - b);
+    let currentId = String(clip.id), currentStart = geom.starts[index];
+    beats.forEach((beat, n) => {
+      const offset = beat - currentStart;
+      if (offset < minFragmentSec) {
+        skippedBeats.push({ timeSec: round3(beat), clipId: clip.id,
+          reason: `within ${minFragmentSec}s of previous cut/edge` });
+        return;
+      }
+      const idA = `${clip.id}-beat${n}a`, idB = `${clip.id}-beat${n}b`;
+      operations.push({
+        op: "split_clip", clipId: currentId, offsetSec: round3(offset), idA, idB,
+        reason: `Beat-aligned cut at ${beat.toFixed(2)}s (speech-checked).`,
+      });
+      currentId = idB; currentStart = beat;
+    });
+  });
+  return { operations, skippedBeats };
+}
+
+export function punchInPlan(project: JsonObject, atSec: number,
+  scale = 118, reason = "Emphasis punch-in") {
+  const geom = timelineGeometry(project);
+  for (let index = 0; index < (project.clips as JsonObject[]).length; index++) {
+    const clip = (project.clips as JsonObject[])[index];
+    const offset = atSec - geom.starts[index];
+    if (offset >= 0.8 && offset <= geom.durations[index] - 0.8) {
+      const idB = `${clip.id}-punch`;
+      return {
+        title: "Punch-in zoom",
+        rationale: `${reason} at ${atSec.toFixed(2)}s: split + scale to ${scale}%.`,
+        operations: [
+          { op: "split_clip", clipId: clip.id, offsetSec: round3(offset),
+            idA: `${clip.id}-pre`, idB, reason },
+          { op: "patch_clip", clipId: idB, patch: { scaleX: scale, scaleY: scale },
+            reason: "Punch-in scale on emphasis piece." },
+        ],
+      };
+    }
+  }
+  return null;
 }

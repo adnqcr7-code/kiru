@@ -213,7 +213,7 @@ pub struct TimelineClip {
     #[serde(default)]
     pub sfx: String,
     // Inspector: Transform / Cropping / Color. All defaulted so old
-    // project JSON still loads. Rotation is preview-only; scale/
+    // project JSON still loads. Rotation exports via ffmpeg rotate (round 9, centre pivot); scale/
     // position/anchor/crop/color apply in export (anchor pivots the
     // crop window; scale < 100% pads the frame — see
     // clip_crop_filter / clip_pad_filter).
@@ -693,7 +693,7 @@ fn is_hidden(project: &Project, track: &str) -> bool {
 // crop on the source frame (inserted before the 1280x720 scale); color
 // sliders become the colour step after the preset grade (see
 // clip_color_filter). Identity values produce no filter at all, so untouched clips export
-// exactly as before. Rotation is preview-only (no ffmpeg rotate here).
+// exactly as before. Rotation exports in clip_base_chain (round 9).
 //
 // Anchor (round-3 fix): anchor_x/anchor_y (%, default 50/50) are the
 // point the scale pivots around, matching the preview's
@@ -737,7 +737,7 @@ fn is_hidden(project: &Project, track: &str) -> bool {
 // window inside the source frame, so at extreme pos the picture
 // stops at the source edge instead of sliding partly out of the
 // monitor (preview shows background there); rotation stays
-// preview-only, and keyframe motion on a sub-100% axis stays
+// centre-pivot in export, and keyframe motion on a sub-100% axis stays
 // preview-only in the pad step (see clip_pad_filter).
 //
 // Keyframes (round 2): with exactly 1 keyframe the clip uses that
@@ -1562,7 +1562,11 @@ fn drawtext_spec(font: &str, text: &str, y: &str, gs: f64, ge: f64, anim: &str) 
         _ => ("(w-text_w)/2".to_string(), fs_s.clone(), String::new()),
     };
     format!(
-        "drawtext=fontfile={font}:text='{text}':fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=18:x={x}:y={y}:enable='between(t,{gs},{ge})'{alpha}",
+        // Half-open [gs, ge) like typewriter_steps (round 9):
+        // between() is inclusive, so a caption ending exactly at
+        // a clip boundary drew one frame into the next clip,
+        // stacked under that clip's own caption.
+        "drawtext=fontfile={font}:text='{text}':fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=18:x={x}:y={y}:enable='gte(t,{gs})*lt(t,{ge})'{alpha}",
         font = font,
         text = text,
         fs = fs_expr,
@@ -1769,7 +1773,7 @@ fn probe_clip_blocking(path: String) -> Result<ClipInfo, String> {
         .args([
             "-v", "error",
             "-show_entries", "format=duration",
-            "-show_entries", "stream=codec_name,codec_type,width,height,r_frame_rate,avg_frame_rate,sample_aspect_ratio",
+            "-show_entries", "stream=codec_name,codec_type,width,height,r_frame_rate,avg_frame_rate,sample_aspect_ratio:stream_disposition=attached_pic",
             "-of", "json",
             &path,
         ])
@@ -1801,7 +1805,13 @@ fn probe_clip_blocking(path: String) -> Result<ClipInfo, String> {
     if let Some(streams) = v["streams"].as_array() {
         for s in streams {
             match s["codec_type"].as_str() {
-                Some("video") if info.width == 0 => {
+                // Round 9: skip attached cover art (mp3/m4a album
+                // art is a "video" stream) — it used to win the
+                // width/height/fps slot over the real picture.
+                Some("video")
+                    if info.width == 0
+                        && s["disposition"]["attached_pic"].as_u64().unwrap_or(0) == 0 =>
+                {
                     info.width = s["width"].as_u64().unwrap_or(0) as u32;
                     info.height = s["height"].as_u64().unwrap_or(0) as u32;
                     info.sample_aspect_ratio = s["sample_aspect_ratio"]
@@ -1891,19 +1901,32 @@ fn make_thumbnail_blocking(app: AppHandle, path: String) -> Result<String, Strin
             ".{stem}.tmp-{}-{nanos}.jpg",
             std::process::id()
         ));
-        let status = Command::new(ffmpeg_bin())
-            .args([
-                "-y", "-v", "error",
-                "-ss", "1",
-                "-i", &path,
-                "-frames:v", "1",
-                "-q:v", "4",
-                "-vf", "scale=320:-1",
-            ])
-            .arg(&tmp_path)
-            .status()
-            .map_err(|e| format!("ffmpeg failed to run: {e}"))?;
-        if !status.success() {
+        // Round 9: clips shorter than 1s produced NO frame at
+        // -ss 1 (ffmpeg still exits 0), so the rename failed and
+        // short clips never got thumbnails. Retry at 0.
+        let mut status_ok = false;
+        for ss in ["1", "0"] {
+            let status = Command::new(ffmpeg_bin())
+                .args([
+                    "-y", "-v", "error",
+                    "-ss", ss,
+                    "-i", &path,
+                    "-frames:v", "1",
+                    "-q:v", "4",
+                    "-vf", "scale=320:-2",
+                ])
+                .arg(&tmp_path)
+                .status()
+                .map_err(|e| format!("ffmpeg failed to run: {e}"))?;
+            if status.success()
+                && tmp_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            {
+                status_ok = true;
+                break;
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        if !status_ok {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("thumbnail ffmpeg failed for {path}"));
         }
@@ -2137,10 +2160,49 @@ fn save_project(path: String, json: String) -> Result<(), String> {
     let mut project: Project =
         serde_json::from_str(&json).map_err(|e| format!("invalid project JSON: {e}"))?;
     validate_project_aspect(&project)?;
+    // Round 9: never overwrite a media source with project JSON
+    // (a save dialog pointed at a clip file destroyed the clip).
+    for src in project
+        .clips
+        .iter()
+        .map(|c| &c.src)
+        .chain(project.audio_clips.iter().map(|a| &a.src))
+    {
+        if same_output_path(&path, src) {
+            return Err(format!(
+                "refusing to save the project over its own media file: {path}"
+            ));
+        }
+    }
     normalize_auto_caption_versions(&mut project);
     let pretty = serde_json::to_string_pretty(&project)
         .map_err(|e| format!("serialise project: {e}"))?;
-    std::fs::write(&path, pretty).map_err(|e| format!("write {path}: {e}"))?;
+    // Atomic publish (round 9): write a temp file in the same
+    // directory and rename, so a crash/power loss mid-save cannot
+    // leave a truncated project where the good one was.
+    let target = Path::new(&path);
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let tmp_name = format!(
+        ".kiru-save-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = match dir {
+        Some(d) => d.join(&tmp_name),
+        None => PathBuf::from(&tmp_name),
+    };
+    std::fs::write(&tmp, pretty).map_err(|e| format!("write {path}: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        // Windows rename refuses to replace: remove + retry once.
+        let _ = std::fs::remove_file(target);
+        if let Err(e2) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {path}: {e} / {e2}"));
+        }
+    }
     Ok(())
 }
 
@@ -2357,6 +2419,11 @@ fn same_output_path(a: &str, b: &str) -> bool {
 /// batch mode. The 0.05s epsilon covers ffprobe/container rounding
 /// (e.g. a trim_out of 5.0625 against a probed 5.06).
 fn validate_project(project: &Project) -> Result<(), String> {
+    // Round 9: aspect was only checked at save/load, so a project
+    // built by MCP/batch with a bogus aspect exported silently as
+    // 16:9. Fail fast here too (the export-time half of the
+    // aspect-validation-timing blocker; edit-time is frontend).
+    validate_project_aspect(project)?;
     if project.clips.is_empty() {
         return Err("timeline is empty — add a clip before exporting".to_string());
     }
@@ -2795,6 +2862,31 @@ fn default_export_path(app: AppHandle) -> String {
 /// cannot silently write through a dangling link) — blocks the
 /// export unless the caller explicitly confirmed overwrite.
 /// Batch CLI export does not use this: it keeps overwriting.
+/// Round 9 data-loss guard: exporting onto one of the project's
+/// own source files (clip/audio/mask) makes ffmpeg -y truncate
+/// the input it is reading — the source is destroyed and the
+/// export is garbage. Returns the conflicting source label.
+fn export_output_conflict(project: &Project, output_path: &str) -> Option<String> {
+    for c in &project.clips {
+        if same_output_path(output_path, &c.src) {
+            return Some(format!("clip '{}'", c.label));
+        }
+        if let Some(bg) = &c.bg_removal {
+            for p in [&bg.mask_path, &bg.cutout_path] {
+                if !p.is_empty() && same_output_path(output_path, p) {
+                    return Some(format!("clip '{}' background-removal file", c.label));
+                }
+            }
+        }
+    }
+    for a in &project.audio_clips {
+        if same_output_path(output_path, &a.src) {
+            return Some(format!("audio clip '{}'", a.label));
+        }
+    }
+    None
+}
+
 fn export_target_blocked(path: &Path, overwrite: Option<bool>) -> bool {
     overwrite != Some(true) && std::fs::symlink_metadata(path).is_ok()
 }
@@ -2825,6 +2917,11 @@ fn start_export(
         serde_json::from_str(&project_json).map_err(|e| format!("invalid project JSON: {e}"))?;
     normalize_auto_caption_versions(&mut project);
     validate_project(&project)?;
+    if let Some(what) = export_output_conflict(&project, &output_path) {
+        return Err(format!(
+            "export target {output_path} is the source file of {what} — pick a different output so the original is not destroyed"
+        ));
+    }
     if export_target_blocked(Path::new(&output_path), overwrite) {
         return Err(format!(
             "exists: {output_path} already exists — confirm overwrite to replace it"
@@ -3508,6 +3605,14 @@ fn start_caption_job(
     if !Path::new(&audio_path).exists() {
         return Err(format!("audio file not found: {audio_path}"));
     }
+    // Round 9: NaN/negative start/duration used to reach the
+    // sidecar, where `> 0` checks silently turned them into
+    // "whole file" — captions for the wrong span, no error.
+    if !start.is_finite() || start < 0.0 || !duration.is_finite() || duration < 0.0 {
+        return Err(format!(
+            "invalid caption range start={start} duration={duration}"
+        ));
+    }
     let model = match model.as_str() {
         "base.en" | "small.en" => model.clone(),
         _ => "tiny.en".to_string(),
@@ -3607,6 +3712,11 @@ fn start_rembg_job(
 ) -> Result<String, String> {
     if !Path::new(&clip_path).exists() {
         return Err(format!("clip file not found: {clip_path}"));
+    }
+    // Round 9: NaN trims slip past `<=` (false for NaN) and died
+    // cryptically inside ffmpeg -t NaN.
+    if !trim_in.is_finite() || !trim_out.is_finite() || trim_in < 0.0 {
+        return Err(format!("invalid trim range {trim_in}..{trim_out}"));
     }
     if trim_out <= trim_in {
         return Err("empty trim range".to_string());
@@ -4194,6 +4304,19 @@ fn clip_base_chain(
         steps.push(pad);
     }
     steps.push("setsar=1".to_string());
+    // Round 9: rotation was preview-only — a rotated clip exported
+    // unrotated with no warning. Rotate about the frame centre
+    // (preview rotates about the anchor; centre is the anchor
+    // default 50/50, so the common case now matches exactly, and
+    // off-centre anchors are a documented small divergence).
+    // Corners fill black, like the preview's background.
+    if c.rotation.is_finite() && c.rotation.abs() > 1e-9 {
+        let rad = c.rotation.clamp(-180.0, 180.0).to_radians();
+        steps.push(format!(
+            "rotate={rad:.6}:ow=1280:oh=720:c=black",
+            rad = rad
+        ));
+    }
     // Post-scale grade part: vignette (frame-relative geometry).
     if let Some(post) = grade_post {
         steps.push(post.to_string());
@@ -4301,6 +4424,12 @@ fn run_export_opts(
     // Round 4 Part B (Phase 6 guard): direct callers bypass
     // validate_project, so the proxy check runs here too.
     perf::assert_no_proxy_sources(project)?;
+    // Round 9: same for the output-vs-source data-loss guard.
+    if let Some(what) = export_output_conflict(project, output_path) {
+        return Err(format!(
+            "export target {output_path} is the source file of {what} — pick a different output so the original is not destroyed"
+        ));
+    }
     // Round 3 timeline: effective (speed-adjusted) durations, xfade
     // overlaps, per-clip timeline starts, and the true total. These
     // drive caption timing, SFX/audio delays, apad, and progress.
@@ -5298,13 +5427,24 @@ fn start_media_server(allowed_dirs: Vec<PathBuf>) -> Result<String, String> {
 }
 
 fn pct_decode(s: &str) -> Vec<u8> {
+    // Byte-wise hex parse (round 9): slicing &s[i+1..i+3] panicked
+    // when a '%' was followed by a multi-byte UTF-8 char (the slice
+    // split the char), killing the handler thread mid-request.
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(hi * 16 + lo);
                 i += 3;
                 continue;
             }
@@ -5316,16 +5456,28 @@ fn pct_decode(s: &str) -> Vec<u8> {
 }
 
 fn media_content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "mp4" => "video/mp4",
+    // Case-insensitive (round 9): camera/phone files are often
+    // .MP4/.MOV — octet-stream made WebKit refuse to play them.
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",
+        "webp" => "image/webp",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
         "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
         _ => "application/octet-stream",
     }
 }
@@ -5443,6 +5595,9 @@ fn handle_media_conn(mut stream: std::net::TcpStream, allowed_dirs: &[PathBuf]) 
     let _conn_guard = MediaConnGuard;
     use std::io::{Read, Seek, SeekFrom, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    // Round 9: a stalled reader must not hold a handler thread +
+    // connection slot forever on write either.
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     // Keep-alive loop: serve sequential requests on one connection
     // (browser/video element reuses it for Range seeks instead of a
     // new TCP+thread per request). Idle timeout above closes it.
@@ -5480,12 +5635,16 @@ fn handle_media_conn(mut stream: std::net::TcpStream, allowed_dirs: &[PathBuf]) 
             if line.is_empty() {
                 break;
             }
+            // Header names are case-insensitive (round 9): the old
+            // Range check only accepted "Range:"/"range:", so a
+            // client sending "RANGE:" got a silent 200 full-file
+            // reply instead of the 206 its seek asked for.
             let lower = line.to_ascii_lowercase();
             if lower.starts_with("connection:") && lower.contains("close") {
                 close_after = true;
             }
-            if let Some(v) = line.strip_prefix("Range:").or_else(|| line.strip_prefix("range:")) {
-                range_raw = Some(v.trim().to_string());
+            if lower.starts_with("range:") {
+                range_raw = Some(line[6..].trim().to_string());
             }
             if lower.starts_with("host:") {
                 host = Some(line[5..].trim().to_string());
@@ -5496,10 +5655,16 @@ fn handle_media_conn(mut stream: std::net::TcpStream, allowed_dirs: &[PathBuf]) 
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
-        if method != "GET" {
+        // HEAD = GET headers, no body (round 9): some media stacks
+        // probe with HEAD first; a 405 there can fail the load.
+        let head_only = method == "HEAD";
+        if method != "GET" && !head_only {
             let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
+        // A literal '?' starts a query string (cache-bust params);
+        // a '?' inside the path itself arrives as %3F.
+        let target = target.split('?').next().unwrap_or(target);
         let encoded = match target.strip_prefix("/file/") {
             Some(e) => e,
             None => {
@@ -5559,7 +5724,7 @@ fn handle_media_conn(mut stream: std::net::TcpStream, allowed_dirs: &[PathBuf]) 
         if stream.write_all(headers.as_bytes()).is_err() {
             return;
         }
-        if len != 0 {
+        if len != 0 && !head_only {
             if file.seek(SeekFrom::Start(start)).is_err() {
                 return;
             }
@@ -9291,6 +9456,49 @@ mod tests {
         assert_eq!(parse_range_header(Some("nonsense"), 100), RangeOutcome::Ignore);
     }
 
+
+    #[test]
+    fn r9_media_decode_and_content_type() {
+        // pct_decode must not panic on '%' + multi-byte UTF-8.
+        assert_eq!(pct_decode("%41%42"), b"AB");
+        assert_eq!(pct_decode("%\u{00e9}x"), "%\u{00e9}x".as_bytes());
+        assert_eq!(pct_decode("%zz"), b"%zz");
+        assert_eq!(pct_decode("a%2"), b"a%2");
+        // Uppercase extensions play instead of octet-stream.
+        assert_eq!(media_content_type(Path::new("CLIP.MP4")), "video/mp4");
+        assert_eq!(media_content_type(Path::new("clip.MOV")), "video/quicktime");
+        assert_eq!(media_content_type(Path::new("song.M4A")), "audio/mp4");
+    }
+
+    #[test]
+    fn r9_export_and_save_refuse_to_destroy_sources() {
+        let proj = test_project();
+        let src = proj.clips[0].src.clone();
+        assert!(export_output_conflict(&proj, &src).is_some());
+        assert!(export_output_conflict(&proj, "/tmp/kiru-r9-other-out.mp4").is_none());
+        // save_project over a clip source is refused, file untouched.
+        let json = serde_json::to_string(&proj).unwrap();
+        let err = save_project(src.clone(), json).expect_err("save over source");
+        assert!(err.contains("own media file"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn r9_validate_project_rejects_bad_aspect() {
+        let mut proj = test_project();
+        proj.aspect = Some("4:3".to_string());
+        let err = validate_project(&proj).expect_err("bad aspect at export");
+        assert!(err.contains("aspect"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn r9_rotation_reaches_export_chain() {
+        let mut c = test_clip();
+        let plain = clip_base_chain(&c, 0, 0, c.trim_in, c.trim_out, false);
+        assert!(!plain.contains("rotate="), "unrotated chain unchanged: {plain}");
+        c.rotation = 90.0;
+        let rotated = clip_base_chain(&c, 0, 0, c.trim_in, c.trim_out, false);
+        assert!(rotated.contains("rotate=1.570796"), "90deg in radians: {rotated}");
+    }
 }
 
 // ------------------------------------------------------------ app setup

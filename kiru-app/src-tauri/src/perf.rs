@@ -1109,12 +1109,23 @@ fn spawn_managed_job(
             },
         );
     }
-    let mut child = cmd
+    let mut child = match cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn {label}: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            // Round 9: the record was inserted BEFORE spawn, so a
+            // spawn failure left a forever-"running" job — for AI
+            // jobs that wedged ai_running_jobs at max and every
+            // later AI job was refused as "busy" until restart.
+            let mut map = lock_jobs_map(jobs_map());
+            map.remove(&id);
+            return Err(format!("spawn {label}: {e}"));
+        }
+    };
     // Drain stdout/stderr on their own threads from the start (see
     // spawn_drainer): a child that logs verbosely must never wedge
     // on a full pipe.
@@ -1123,6 +1134,16 @@ fn spawn_managed_job(
     {
         let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(child);
+    }
+    // Round 9: a cancel that landed while spawning (child slot
+    // still empty) set the flag but found no child to kill; honour
+    // it now instead of running the job to completion.
+    if cancel_flag.load(Ordering::SeqCst) {
+        let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut c) = slot.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
     let id2 = id.clone();
     let started = Instant::now();
@@ -1270,9 +1291,13 @@ pub fn cancel_job(job_id: String) -> Result<bool, String> {
     if let Some(mut child) = slot.take() {
         let _ = child.kill();
         let _ = child.wait();
-        return Ok(true);
     }
-    Ok(false)
+    // Round 9: true even when the slot was empty — either the job
+    // is still spawning (spawn_managed_job honours the flag right
+    // after inserting the child) or the worker already reaped it
+    // and will mark it cancelled. The old false told callers the
+    // cancel failed while the flag was in fact set.
+    Ok(true)
 }
 
 // ------------------------------------------------------------ proxies (Phase 6)
@@ -1436,6 +1461,38 @@ fn release_generation(map: &GenerationClaims, key: &str) {
     guard.remove(key);
 }
 
+/// Round 9 (proxy follower jobId:null window): the leader claims
+/// with job_id None and only fills it after spawn, so a follower
+/// arriving in between got jobId:null + proxyPath:null. The
+/// frontend polls only the ids it collected, so it finished
+/// polling instantly, refreshed the proxy map before the proxy
+/// existed, and never switched the preview over. A follower now
+/// waits briefly for the leader to publish its job id (spawn is
+/// milliseconds; 2 s is generous) and returns that id. If the
+/// claim disappears first (leader failed / already published),
+/// returns None and the caller re-checks proxy existence.
+fn wait_for_generation_job(
+    map: &GenerationClaims,
+    key: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let started = Instant::now();
+    loop {
+        {
+            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(key) {
+                Some(Some(id)) => return Some(id.clone()),
+                Some(None) => {}
+                None => return None,
+            }
+        }
+        if started.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Unique temp path beside `final_path` (same directory, so the
 /// publish rename is atomic on one filesystem). The `.part`
 /// suffix keeps it invisible to every `*.mp4` listing and to the
@@ -1566,6 +1623,27 @@ pub fn ensure_proxy(_app: AppHandle, path: String, quality: String) -> Result<Pr
     // so a follower can never observe a partial final-path file.
     let out_str = out.to_string_lossy().to_string();
     if let GenerationClaim::Follower(job_id) = claim_generation(generation_claims(), &out_str) {
+        // Round 9: resolve the leader's job id instead of handing
+        // back the null-window value (see wait_for_generation_job).
+        let job_id = match job_id {
+            Some(id) => Some(id),
+            None => wait_for_generation_job(
+                generation_claims(),
+                &out_str,
+                Duration::from_secs(2),
+            ),
+        };
+        // Claim vanished with no id: the leader either published
+        // (proxy now exists) or failed — say which, so the caller
+        // does not poll a job that will never report.
+        if job_id.is_none() && out.exists() {
+            register_media_path(&out);
+            return Ok(ProxyEnsure {
+                job_id: None,
+                proxy_path: Some(out_str),
+                note: "proxy already exists".to_string(),
+            });
+        }
         return Ok(ProxyEnsure {
             job_id,
             proxy_path: None,
@@ -3220,4 +3298,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn r9_proxy_follower_waits_for_leader_job_id() {
+        // Follower arriving in the null window must resolve the
+        // leader's id once published, not return None instantly.
+        let claims: std::sync::Arc<GenerationClaims> =
+            std::sync::Arc::new(Mutex::new(HashMap::new()));
+        assert!(matches!(
+            claim_generation(&claims, "k"),
+            GenerationClaim::Leader
+        ));
+        let claims2 = claims.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            set_generation_job(&claims2, "k", "proxy-42");
+        });
+        let id = wait_for_generation_job(&claims, "k", Duration::from_secs(2));
+        setter.join().unwrap();
+        assert_eq!(id.as_deref(), Some("proxy-42"));
+        // Claim released with no id -> None promptly (leader failed).
+        release_generation(&claims, "k");
+        assert_eq!(
+            wait_for_generation_job(&claims, "k", Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn r9_spawn_failure_leaves_no_running_job() {
+        // A program that does not exist: spawn fails, and no
+        // forever-"running" record may remain (it wedged AI jobs).
+        let cmd = std::process::Command::new("/nonexistent/kiru-no-such-program");
+        let r = spawn_managed_job("r9test", "r9 spawn fail", cmd, None, 0, None, None);
+        assert!(r.is_err());
+        let map = lock_jobs_map(jobs_map());
+        assert!(
+            !map.values().any(|rec| rec.status.kind == "r9test"),
+            "spawn failure must not leave a job record"
+        );
+    }
 }

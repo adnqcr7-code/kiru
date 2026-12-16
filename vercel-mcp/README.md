@@ -36,7 +36,7 @@ The server uses `mcp-handler` 2.x: stateless 2026-07-28 MCP with
 
 ## Tools
 
-25 tools:
+33 tools:
 
 - Status/project: `kiru_status`, `kiru_create_project`,
   `kiru_open_project`, `kiru_add_media_reference`, `kiru_list_media`,
@@ -47,6 +47,11 @@ The server uses `mcp-handler` 2.x: stateless 2026-07-28 MCP with
   `kiru_apply_edit_plan`, `kiru_suggest_highlights`,
   `kiru_suggest_beat_cuts`, `kiru_tighten_pauses`, `kiru_add_captions`,
   `kiru_make_short`
+- AI-power plans (supplied measurements only): `kiru_beat_plan`
+  (velocity shapes + honest extend), `kiru_shot_match`,
+  `kiru_caption_beat_highlight`, `kiru_list_effects`,
+  `kiru_effect_schema`, `kiru_apply_effects`, `kiru_motion_easing`,
+  `kiru_recipe`
 - History: `kiru_create_checkpoint`, `kiru_list_checkpoints`,
   `kiru_rollback`, `kiru_undo`, `kiru_redo`
 

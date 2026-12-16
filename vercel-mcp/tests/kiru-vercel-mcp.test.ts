@@ -76,7 +76,7 @@ test("health, legacy initialize, modern discover, tools/resources/prompts", asyn
   const health = await fetch(`${baseUrl}?health=1`).then((r) => r.json()) as any;
   assert.equal(health.ok, true);
   assert.equal(health.startsEmpty, true);
-  assert.equal(health.tools.length, 25);
+  assert.equal(health.tools.length, 33);
 
   const init = await rpc("initialize", {
     protocolVersion: "2025-06-18",
@@ -90,7 +90,7 @@ test("health, legacy initialize, modern discover, tools/resources/prompts", asyn
   assert.deepEqual(discover.supportedVersions, ["2026-07-28"]);
 
   const tools = await rpc("tools/list");
-  assert.equal(tools.tools.length, 25);
+  assert.equal(tools.tools.length, 33);
   assert(tools.tools.some((tool: any) => tool.name === "kiru_get_understanding_bundle"));
   assert(!tools.tools.some((tool: any) => tool.name === "kiru_export"));
 
@@ -152,7 +152,7 @@ test("clean state-token text-only edit flow with undo/checkpoint/export", async 
     ],
   };
   const bundle = await callTool("kiru_get_understanding_bundle", {
-    stateToken,
+    stateToken, detail: "standard",
     transcript,
     storyboard: { shots: [{ shotId: "shot:opening:001", clipId: "clip-opening", startSec: 0, endSec: 6, dominantColor: "teal", motionAmount: 0.2 }] },
     audioSignals: { silenceGaps: [{ startSec: 2, endSec: 3.2 }], loudPeaks: [{ timeSec: 4 }], beatMarkersSec: [0, 3.2] },

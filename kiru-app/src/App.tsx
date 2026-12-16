@@ -39,7 +39,6 @@ import {
   clipDuration,
   clipStarts,
   clipTransformAt,
-  dimColor,
   EASING_PRESETS,
   Easing,
   FILTERS,
@@ -136,7 +135,7 @@ function releaseThumbGate() {
   thumbGateReleased = true;
   thumbGateResolve?.();
 }
-window.setTimeout(releaseThumbGate, 3500);
+window.setTimeout(releaseThumbGate, 1400);
 const THUMB_CACHE_MAX = 64;
 const thumbPromiseCache = new Map<string, Promise<string>>();
 async function thumbUrl(bin: BinClip, urlFn: (p: string) => string, immediate = false): Promise<string> {
@@ -198,7 +197,71 @@ function fetchPreviewFrame(resolvedPath: string, t: number, width: number): Prom
   return pending;
 }
 
-type LeftTab = "media" | "effects" | "transitions" | "titles" | "audio";
+type LeftTab = "media" | "effects" | "transitions" | "titles" | "audio" | "ai";
+
+/** Round 10: measured beat times (timeline seconds) may ride along in
+ *  project JSON as `beats: number[]` — written by MCP beat analysis,
+ *  read by the GUI marker/snap layer. Optional + additive: old
+ *  projects load unchanged, save round-trips the field untouched,
+ *  and an absent/empty array renders no markers (never faked). */
+type ProjectWithBeats = Project & { beats?: number[] };
+
+function sanitizeBeats(raw: unknown, total: number): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out = raw
+    .filter((b): b is number => typeof b === "number" && Number.isFinite(b) && b >= 0 && (total <= 0 || b <= total))
+    .sort((a, b) => a - b);
+  return out.filter((b, i) => i === 0 || b - out[i - 1] > 0.01);
+}
+
+/** Circle-It stroke: points in frame % (0..100), resolution-free. */
+type CircleStroke = { x: number; y: number }[];
+
+/** Round 10 velocity shapes (research invention #1): named speed
+ *  curves written as REAL speed keyframes across the clip's source
+ *  length. t = fraction of source, speed in x, easing = segment
+ *  easing to the next keyframe (SPEED CONTRACT in types.ts). */
+const VELOCITY_PRESETS: {
+  id: string; label: string; desc: string;
+  shape: { at: number; speed: number; easing: SpeedEasing }[];
+}[] = [
+  {
+    id: "whip-in", label: "Whip-In", desc: "Fast in, settles",
+    shape: [
+      { at: 0, speed: 3.2, easing: "ease-out" },
+      { at: 0.35, speed: 1, easing: "smooth" },
+      { at: 1, speed: 1, easing: "smooth" },
+    ],
+  },
+  {
+    id: "impact-freeze", label: "Impact Freeze", desc: "Hit, hold, release",
+    shape: [
+      { at: 0, speed: 1.8, easing: "ease-out" },
+      { at: 0.3, speed: 0.25, easing: "smooth" },
+      { at: 0.55, speed: 0.25, easing: "fast-start" },
+      { at: 0.82, speed: 2.2, easing: "smooth" },
+      { at: 1, speed: 1, easing: "smooth" },
+    ],
+  },
+  {
+    id: "slow-mo-glide", label: "Slow-Mo Glide", desc: "Dip slow, glide out",
+    shape: [
+      { at: 0, speed: 1, easing: "smooth" },
+      { at: 0.25, speed: 0.4, easing: "smooth" },
+      { at: 0.75, speed: 0.4, easing: "smooth" },
+      { at: 1, speed: 1, easing: "smooth" },
+    ],
+  },
+  {
+    id: "s-curve-exit", label: "S-Curve Exit", desc: "Builds, whips out",
+    shape: [
+      { at: 0, speed: 0.7, easing: "smooth" },
+      { at: 0.5, speed: 1, easing: "fast-start" },
+      { at: 0.85, speed: 3, easing: "smooth" },
+      { at: 1, speed: 3.2, easing: "smooth" },
+    ],
+  },
+];
 type InspTab = "inspector" | "color" | "audio" | "perf";
 type TrackKey = "v1" | "v2" | "v3" | "a1";
 
@@ -297,9 +360,11 @@ export default function App() {
   // Stable identity: thumbnail effects depend on mediaUrl, so a new
   // function every render used to re-run them constantly.
   const mediaUrl = useCallback((path: string) =>
-    mediaBaseRef.current
-      ? `${mediaBaseRef.current}/file/${encodeURIComponent(path)}`
-      : convertFileSrc(path), []);
+    path.startsWith("/media/")
+      ? path
+      : mediaBaseRef.current
+        ? `${mediaBaseRef.current}/file/${encodeURIComponent(path)}`
+        : convertFileSrc(path), []);
   // Round 4 Part B (Phase 6): preview prefers the editing proxy
   // when one exists for this clip; export always uses the original
   // (the Rust side rejects proxy sources — see assert_no_proxy_sources).
@@ -349,6 +414,14 @@ export default function App() {
   const [maskMonitorOn, setMaskMonitorOn] = useState(true);
   const [maskMonitor, setMaskMonitor] = useState<{ clipId: string; maskPath: string; srcT: number; url: string; coverage: number } | null>(null);
   const [monitorReady, setMonitorReady] = useState(false);
+  // R9c: cold placeholder stays up briefly after first presented
+  // frame — that frame can still paint black for a beat.
+  const [previewPhGone, setPreviewPhGone] = useState(false);
+  useEffect(() => {
+    if (!monitorReady) return;
+    const t = window.setTimeout(() => setPreviewPhGone(true), 1100);
+    return () => window.clearTimeout(t);
+  }, [monitorReady]);
   const monitorReadyRef = useRef(false);
   const firstFrameWaitersRef = useRef<(() => void)[]>([]);
   // First presented frame: release thumbnails + deferred startup
@@ -384,6 +457,20 @@ export default function App() {
   // ---- redesign state ----
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [leftTab, setLeftTab] = useState<LeftTab>("media");
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiCopied, setAiCopied] = useState(false);
+  // Round 10 Circle-It: draw on the paused frame, one-line prompt,
+  // copyable context packet for the MCP AI (no fake generation).
+  const [circleMode, setCircleMode] = useState(false);
+  const [circleStrokes, setCircleStrokes] = useState<CircleStroke[]>([]);
+  const [circlePrompt, setCirclePrompt] = useState("");
+  const [circleCopied, setCircleCopied] = useState(false);
+  const circleDrawingRef = useRef(false);
+  // Round 10 beat markers + snap (only when project JSON carries
+  // measured `beats`; empty = no markers, snap is a no-op).
+  const [beatSnap, setBeatSnap] = useState(true);
+  const beatSnapRef = useRef(true);
+  beatSnapRef.current = beatSnap;
   const [treeFilter, setTreeFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspTab>("inspector");
@@ -437,6 +524,21 @@ export default function App() {
     window.clearTimeout(hoverTimerRef.current);
     setHoverPreview(null);
   };
+  // Round 10: snap a timeline time to the nearest measured beat
+  // within `thresholdSec` (no beats / snap off = identity). Used by
+  // ruler drag, program scrub and clip-edge trim ONLY — frame-step
+  // and programmatic seeks stay exact.
+  const snapToBeat = (t: number, thresholdSec: number): number => {
+    if (!beatSnapRef.current) return t;
+    const beats = sanitizeBeats((projectRef.current as ProjectWithBeats | null)?.beats, totalRef.current);
+    let best = t;
+    let bestD = thresholdSec;
+    for (const b of beats) {
+      const d = Math.abs(b - t);
+      if (d <= bestD) { bestD = d; best = b; }
+    }
+    return best;
+  };
   // Round 5 ruler: the FULL ruler band is clickable AND draggable.
   // Pointer events are unreliable in this WebKitGTK build, so both
   // pointer and mouse paths start a drag; a guard timestamp stops
@@ -450,12 +552,14 @@ export default function App() {
     if (totalRef.current <= 0 || rulerDragRef.current) return;
     rulerDragRef.current = true;
     clearHoverPreview();
-    seek(rulerTimeAt(clientX, rect.left, rect.width, totalRef.current));
+    // Beat snap threshold ≈ 10px of ruler travel.
+    const snapThresh = rect.width > 0 ? (10 / rect.width) * totalRef.current : 0;
+    seek(snapToBeat(rulerTimeAt(clientX, rect.left, rect.width, totalRef.current), snapThresh));
     let lastX = clientX;
     const onMove = (me: MouseEvent | PointerEvent) => {
       if (me.clientX === lastX) return; // paired pointer+mouse event
       lastX = me.clientX;
-      seek(rulerTimeAt(me.clientX, rect.left, rect.width, totalRef.current), { coalesce: true });
+      seek(snapToBeat(rulerTimeAt(me.clientX, rect.left, rect.width, totalRef.current), snapThresh), { coalesce: true });
     };
     const cleanup = () => {
       rulerDragRef.current = false;
@@ -483,7 +587,7 @@ export default function App() {
   // nothing mutates until the pointer has moved >5px (armed), so an
   // ordinary click on a clip edge cannot trim. Escape/blur cancels
   // and restores the original trim.
-  const trimDragRef = useRef<{ id: string; edge: "in" | "out"; startX: number; trimIn: number; trimOut: number; pxPerSec: number; armed: boolean } | null>(null);
+  const trimDragRef = useRef<{ id: string; edge: "in" | "out"; startX: number; trimIn: number; trimOut: number; pxPerSec: number; armed: boolean; clipStart: number; speed: number } | null>(null);
   const trimDragEndRef = useRef(0);
 
   const startTrimDrag = (e: React.MouseEvent, c: TimelineClip, edge: "in" | "out", binDur: number) => {
@@ -492,7 +596,12 @@ export default function App() {
     if (requireUnlocked("v1")) return;
     if (totalRef.current <= 0 || tlWidth <= 110) return;
     const pxPerSec = (tlWidth - 110) / totalRef.current;
-    trimDragRef.current = { id: c.id, edge, startX: e.clientX, trimIn: c.trimIn, trimOut: c.trimOut, pxPerSec, armed: false };
+    // Beat snap anchors: the clip's timeline start + base speed map
+    // a source-seconds trim delta to a timeline edge position
+    // (exact at constant speed; approximate inside a speed ramp).
+    const clipIdx = projectRef.current?.clips.findIndex((x) => x.id === c.id) ?? -1;
+    const clipStart = clipIdx >= 0 && projectRef.current ? clipStarts(projectRef.current.clips)[clipIdx] ?? 0 : 0;
+    trimDragRef.current = { id: c.id, edge, startX: e.clientX, trimIn: c.trimIn, trimOut: c.trimOut, pxPerSec, armed: false, clipStart, speed: Math.max(0.25, baseSpeed(c)) };
     const restore = () => {
       const d = trimDragRef.current;
       if (d?.armed) {
@@ -523,7 +632,19 @@ export default function App() {
         historyGestureRef.current = `trim-${d.id}-${d.edge}-${Date.now()}`;
         setSelectedId(c.id);
       }
-      const ds = (clientX - d.startX) / d.pxPerSec;
+      let ds = (clientX - d.startX) / d.pxPerSec;
+      // Snap the dragged EDGE's timeline position to a beat (≈10px).
+      // "in" edge sits at clipStart + ds/speed; "out" edge at
+      // clipStart + (trimOut-trimIn+ds)/speed. Convert the snapped
+      // edge back to a source-seconds delta.
+      const snapThresh = 10 / d.pxPerSec;
+      if (d.edge === "in") {
+        const edgeT = d.clipStart + ds / d.speed;
+        ds = (snapToBeat(edgeT, snapThresh) - d.clipStart) * d.speed;
+      } else {
+        const edgeT = d.clipStart + (d.trimOut - d.trimIn + ds) / d.speed;
+        ds = (snapToBeat(edgeT, snapThresh) - d.clipStart) * d.speed - (d.trimOut - d.trimIn);
+      }
       updateClips((cs) => cs.map((x) => {
         if (x.id !== d.id) return x;
         if (d.edge === "in") {
@@ -568,7 +689,7 @@ export default function App() {
     window.addEventListener("blur", onCancel);
     window.addEventListener("keydown", onKey);
   };
-  const [openSec, setOpenSec] = useState({ transform: true, cropping: false, color: false, motion: false, speed: false, mask: false, chroma: false, bg: false });
+  const [openSec, setOpenSec] = useState({ transform: typeof window === "undefined" || window.innerHeight > 860, cropping: false, color: false, motion: false, speed: false, mask: false, chroma: false, bg: false });
 
   // ---- round 4: auto captions + background removal ----
   type AiJobState = { jobId: string; percent: number; status: string; message: string };
@@ -688,6 +809,7 @@ export default function App() {
   const inspectorRef = useRef<HTMLElement>(null);
   const [tlWidth, setTlWidth] = useState(0);
   const inspScrollRef = useRef(0);
+  const [inspScrolled, setInspScrolled] = useState(false);
   // Frame-stale: true only while the frame on screen is NOT the
   // frame at the playhead (seek / fallback load in flight). It is
   // set when such a change starts and cleared only when the new
@@ -859,11 +981,20 @@ export default function App() {
     let done = false;
     let fallbackTimer = 0;
     let pollTimer = 0;
+    let rvfcId = 0;
     const finish = () => {
       if (done) return;
       done = true;
       window.clearTimeout(fallbackTimer);
       window.clearTimeout(pollTimer);
+      // R9d bug patch: disarm rvfc so it cannot fire into a later
+      // seek's deck-state checks after this wait already settled.
+      const cancelRvfc = (v as HTMLVideoElement & {
+        cancelVideoFrameCallback?: (id: number) => void;
+      }).cancelVideoFrameCallback;
+      if (rvfcId && typeof cancelRvfc === "function") {
+        try { cancelRvfc.call(v, rvfcId); } catch { /* already fired */ }
+      }
       v.removeEventListener("seeked", onEvent);
       v.removeEventListener("loadeddata", onEvent);
       cb();
@@ -878,7 +1009,7 @@ export default function App() {
     }).requestVideoFrameCallback;
     if (typeof rvfc === "function") {
       try {
-        rvfc.call(v, () => finish());
+        rvfcId = rvfc.call(v, () => finish());
       } catch {
         /* events + poll below still settle this */
       }
@@ -944,13 +1075,13 @@ export default function App() {
     if (tcRef.current) tcRef.current.textContent = timecode(t);
     const tot = totalRef.current;
     if (markerRef.current && tot > 0) {
-      markerRef.current.style.left = `calc(110px + (100% - 110px) * ${t / tot})`;
+      markerRef.current.style.left = `calc(112px + (100% - 112px) * ${t / tot})`;
     }
     const scrub = scrubRef.current;
     if (scrub && tot > 0) {
       scrub.value = String(t);
       const pct = (t / tot) * 100;
-      scrub.style.background = `linear-gradient(to right, #ff6b2c ${pct}%, #262626 ${pct}%)`;
+      scrub.style.background = `linear-gradient(to right, #c6f24e ${pct}%, #3a4034 ${pct}%)`;
     }
   };
   const playheadRef = useRef(0);
@@ -975,6 +1106,8 @@ export default function App() {
   const pauseSeqRef = useRef(0);
   const pauseNowRef = useRef<() => void>(() => {});
   const seekFrameTokenRef = useRef(0);
+  const previewFetchInFlightRef = useRef(0);
+  const pendingStepRef = useRef<{ target: number; at: number } | null>(null);
   // Round 7: seek() already reconciles decks synchronously; the
   // [playhead] effect that follows must not reconcile a second
   // time for the same playhead/project/proxy state.
@@ -1892,8 +2025,51 @@ export default function App() {
           // thumbUrl promise cache (bin + timeline + swatches share
           // one request per clip); no duplicate ensure_thumbnails.
         } catch (e) {
-          setStatus(`Could not load bundled clips: ${String(e)}`);
-          proj = { title: "KIRU v1 test", fps: FPS, width: 1280, height: 720, aspect: "16:9", bin: [], clips: [] };
+          // Round 9: plain-browser preview (no Tauri) seeds the bundled
+          // public clips so the editor is usable/demoable on the web.
+          // Inside Tauri a load failure still yields an empty project.
+          const inTauri = "__TAURI_INTERNALS__" in window;
+          if (!inTauri) {
+            const demoBin: BinClip[] = [
+              { id: "demo1", path: "/media/clips/clip1.mp4", label: "Neon Sakura", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip1.mp4" },
+              { id: "demo2", path: "/media/clips/clip2.mp4", label: "Sunset streets", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip2.mp4" },
+              { id: "demo3", path: "/media/clips/clip3.mp4", label: "Cherry blossoms", duration: 5.06, fps: 30, width: 1024, height: 576, hasAudio: false, thumbPath: "/media/clips/clip3.mp4" },
+              { id: "demo4", path: "/media/overlays/fire.mp4", label: "Fire overlay", duration: 60, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/overlays/fire.mp4" },
+              { id: "demo5", path: "/media/overlays/particles.mp4", label: "Particles overlay", duration: 20, fps: 30, width: 1920, height: 1080, hasAudio: false, thumbPath: "/media/overlays/particles.mp4" },
+              { id: "demo6", path: "/media/sfx/woosh1.mp3", label: "Woosh", duration: 1.2, fps: 0, width: 0, height: 0, hasAudio: true, thumbPath: "" },
+            ];
+            const demoClips: TimelineClip[] = demoBin.slice(0, 3).map((b, i) => ({
+              id: uid("c"), binId: b.id, src: b.path, label: b.label,
+              preset: DEFAULT_PRESET[i] ?? "SHONEN", trimIn: 0, trimOut: b.duration,
+              overlay: DEFAULT_OVERLAY[i] ?? "", captionText: DEFAULT_CAPTION[i] ?? "",
+              captionStart: 0, captionEnd: Math.min(3, b.duration),
+              captionPosition: "bottom" as const, sfx: "",
+              keyframes: i === 0 ? [
+                { t: 0.4, x: 0, y: 0, easing: "ease-out" as const },
+                { t: 2.6, x: 2, y: 0, easing: "smooth" as const },
+                { t: 4.6, x: 0, y: 0, easing: "ease-in" as const },
+              ] : undefined,
+            }));
+            // Round 10: supplied test beats for the browser demo via
+            // ?beats=0.5,1.25,... (timeline seconds) — labelled
+            // "test beats" in the timeline head. No param = no
+            // markers; beats are never invented by the GUI.
+            const testBeats = sanitizeBeats(
+              (new URLSearchParams(window.location.search).get("beats") ?? "")
+                .split(",").map((s) => parseFloat(s)),
+              0
+            );
+            proj = {
+              title: "Neon Sakura — edit", fps: FPS, width: 1280, height: 720, aspect: "16:9",
+              bin: demoBin, clips: demoClips,
+              audioClips: [{ id: uid("a"), binId: "demo6", src: "/media/sfx/woosh1.mp3", label: "Woosh", start: 4.4, duration: 1.2, trimIn: 0, trimOut: 1.2, color: "#8fd14f", volume: 0.8 }],
+              ...(testBeats.length > 0 ? { beats: testBeats } : {}),
+            } as ProjectWithBeats;
+            setStatus("");
+          } else {
+            setStatus(`Could not load bundled clips: ${String(e)}`);
+            proj = { title: "KIRU v1 test", fps: FPS, width: 1280, height: 720, aspect: "16:9", bin: [], clips: [] };
+          }
         }
       }
       proj = normalizeColors(proj);
@@ -1929,6 +2105,7 @@ export default function App() {
       // presented frame (idle), with a fallback so a failed first
       // load cannot defer them forever.
       runAfterFirstFrame(() => {
+        if (!("__TAURI_INTERNALS__" in window)) return;
         refreshSidecar();
         invoke<string>("ffmpeg_version").catch((e) => setStatus(`Video tools missing: ${String(e)}`));
         invoke("gpu_status").then((g) => setGpu(g as { hasGpu: boolean; vramMb: number | null; corridorkey: string | null })).catch(() => {});
@@ -3125,6 +3302,10 @@ export default function App() {
   }, [selectedMaskPath, selectedMaskClipId]);
   const renderGeom = project ? getGeometry(project) : null;
   const starts = renderGeom?.starts ?? [];
+  // Round 10 beat markers: measured beats from project JSON only.
+  const beats = sanitizeBeats((project as ProjectWithBeats | null)?.beats, total);
+  const hasTestBeats = typeof window !== "undefined"
+    && new URLSearchParams(window.location.search).has("beats");
   const active = project && renderGeom ? clipAt(project.clips, playhead, renderGeom) : null;
   const activeClip = active && project ? project.clips[active.index] : null;
   const activeCaption =
@@ -3385,6 +3566,18 @@ export default function App() {
     // frame covering the reveal; with no hold, the cover is the
     // picture and stays until the swap supersedes it.
     if (holdVisibleRef.current && holdHasFrameRef.current) clearKeepOutgoing();
+    else if (keepOutgoingRef.current) {
+      // R9d bug patch: seek-without-hold — the cover is the picture
+      // for now, but arm a bounded clear bound to THIS seek + cover
+      // token so it can never stick over a later position.
+      const coverToken = keepOutgoingRef.current.token;
+      const seq = seekSeqRef.current;
+      window.setTimeout(() => {
+        if (seekSeqRef.current === seq && keepOutgoingRef.current?.token === coverToken) {
+          clearKeepOutgoing();
+        }
+      }, 1500);
+    }
     // Fetch the TARGET frame and paint it on the hold canvas as
     // soon as it arrives. No artificial delay: drag moves are
     // already coalesced to one seek per frame, and the frontend
@@ -3396,13 +3589,20 @@ export default function App() {
       if (at) {
         const clip = p.clips[at.index];
         const srcT = clip.trimIn + sourceTimeForOutput(clip, at.offset);
-        void fetchPreviewFrame(proxyMapRef.current[clip.src] ?? clip.src, srcT, 320)
-          .then((dataUrl) => {
-            if (token === seekFrameTokenRef.current && Math.abs(playheadRef.current - clamped) < 1e-9) {
-              paintHoldImage(dataUrl, token);
-            }
-          })
-          .catch(() => {});
+        // R9d: cap in-flight preview decodes during drag-scrub
+        // (backend permit cap is 2); the release seek re-fetches
+        // the final target, token guard drops stale paints.
+        if (previewFetchInFlightRef.current < 2) {
+          previewFetchInFlightRef.current += 1;
+          void fetchPreviewFrame(proxyMapRef.current[clip.src] ?? clip.src, srcT, 320)
+            .then((dataUrl) => {
+              if (token === seekFrameTokenRef.current && Math.abs(playheadRef.current - clamped) < 1e-9) {
+                paintHoldImage(dataUrl, token);
+              }
+            })
+            .catch(() => {})
+            .finally(() => { previewFetchInFlightRef.current -= 1; });
+        }
       }
     }
     playheadRef.current = clamped;
@@ -3449,7 +3649,14 @@ export default function App() {
 
   const frameStep = (d: number) => {
     pauseNow();
-    const next = Math.max(0, Math.min(totalRef.current, playheadRef.current + d / FPS));
+    // R9d bug patch: accumulate rapid steps from the pending target
+    // while the deck is still seeking, so ,/. presses move exactly
+    // N frames instead of being swallowed by deck state.
+    const now = Date.now();
+    const pending = pendingStepRef.current;
+    const base = pending && now - pending.at < 800 ? pending.target : playheadRef.current;
+    const next = Math.max(0, Math.min(totalRef.current, base + d / FPS));
+    pendingStepRef.current = { target: next, at: now };
     seek(next);
   };
   frameStepRef.current = frameStep;
@@ -4028,8 +4235,9 @@ export default function App() {
   }, []);
   const rulerLabels: number[] = [];
   if (total > 0) {
-    for (let t = 0; t <= total; t += 5) rulerLabels.push(t);
-    if (rulerLabels[rulerLabels.length - 1] !== total) rulerLabels.push(total);
+    const step = total > 180 ? 30 : total > 90 ? 15 : total > 40 ? 10 : 5;
+    for (let t = step; t < total - step * 0.6; t += step) rulerLabels.push(t);
+    rulerLabels.push(total);
   }
   const cutPoints = project ? starts.slice(1) : [];
   const sfxClips = (project?.clips ?? []).filter((c) => c.sfx);
@@ -4062,7 +4270,7 @@ export default function App() {
   ];
 
   const colorSliders = selected ? (
-    <div>
+    <div className="color-sliders">
       {colorFields.map((f) => (
         <SliderField
           key={f.key}
@@ -4073,11 +4281,11 @@ export default function App() {
           onChange={(v) => patchSelected({ [f.key]: v } as Partial<TimelineClip>)}
         />
       ))}
-      <button className="small-btn" onClick={() => patchSelected({ colExposure: 0, colContrast: 0, colSaturation: 0, colTemp: 0, colTint: 0 })}>
-        Reset color
-      </button>
-      <div className="muted small" style={{ marginTop: 6 }}>
-        Color applies in preview and in export.
+      <div className="color-actions">
+        <button className="small-btn" onClick={() => patchSelected({ colExposure: 0, colContrast: 0, colSaturation: 0, colTemp: 0, colTint: 0 })}>
+          Reset color
+        </button>
+        <span className="muted small">Per-clip, over the preset grade.</span>
       </div>
     </div>
   ) : (
@@ -4095,6 +4303,112 @@ export default function App() {
     suppressFollowRef.current = true;
     seek(t);
   };
+
+  // R9e: one honest AI action — copy prompt + timeline context for the
+  // MCP-connected AI. Used by the prompt-pill send button, Enter, and
+  // the Copy button; nothing pretends to run in-app.
+  const copyAiPrompt = () => {
+    const text = `${aiPrompt.trim() || "Review this edit and suggest improvements."}\n\nKIRU timeline: ${project?.clips.length ?? 0} clips, ${timecode(total)}, canvas ${aspect}${selected ? `, selected clip "${selected.label}"` : ""}. Propose a dry-run diff before changing anything.`;
+    void navigator.clipboard?.writeText(text).then(() => setAiCopied(true)).catch(() => setStatus(text));
+  };
+
+  // Round 10 Circle-It: pause on the frame, circle the thing, one
+  // line. The packet carries everything the MCP AI needs to fetch
+  // the exact crop itself (kiru_get_frame crop/cropPoint) — the GUI
+  // never pretends to run or generate anything.
+  const enterCircleMode = () => {
+    pauseNow();
+    if (activeClip) setSelectedId(activeClip.id);
+    setCircleCopied(false);
+    setCircleMode(true);
+    setStatus(""); // R10b: hint lives in the preview chip + prompt pill, never a footer line
+  };
+  const circleBbox = (() => {
+    const pts = circleStrokes.flat();
+    if (pts.length === 0) return null;
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const x = Math.max(0, Math.min(...xs));
+    const y = Math.max(0, Math.min(...ys));
+    const w = Math.max(2, Math.min(100 - x, Math.max(...xs) - x));
+    const h = Math.max(2, Math.min(100 - y, Math.max(...ys) - y));
+    return { x, y, w, h };
+  })();
+  const copyCirclePacket = () => {
+    const clip = activeClip ?? selected;
+    const t = playheadRef.current;
+    const srcT = clip && active
+      ? clip.trimIn + sourceTimeForOutput(clip, active.offset)
+      : null;
+    const packet = {
+      kind: "kiru-circle-it",
+      prompt: circlePrompt.trim() || "Make the circled thing pop",
+      timecode: timecode(t),
+      timelineSec: Math.round(t * 1000) / 1000,
+      clip: clip ? { id: clip.id, label: clip.label } : null,
+      sourceSec: srcT !== null ? Math.round(srcT * 1000) / 1000 : null,
+      circleFramePct: circleBbox
+        ? {
+            x: Math.round(circleBbox.x * 10) / 10,
+            y: Math.round(circleBbox.y * 10) / 10,
+            width: Math.round(circleBbox.w * 10) / 10,
+            height: Math.round(circleBbox.h * 10) / 10,
+          }
+        : null,
+      strokes: circleStrokes.length,
+    };
+    const crop = circleBbox
+      ? {
+          x: Math.round((circleBbox.x / 100) * 1000) / 1000,
+          y: Math.round((circleBbox.y / 100) * 1000) / 1000,
+          width: Math.round((circleBbox.w / 100) * 1000) / 1000,
+          height: Math.round((circleBbox.h / 100) * 1000) / 1000,
+        }
+      : null;
+    const text = [
+      `Circle-It edit: ${packet.prompt}`,
+      `Frame: ${packet.timecode} (${packet.timelineSec}s on the timeline)${clip ? `, clip "${clip.label}"` : ""}${srcT !== null ? `, source ${packet.sourceSec}s` : ""}.`,
+      circleBbox
+        ? `I circled the region x ${packet.circleFramePct!.x}% y ${packet.circleFramePct!.y}% w ${packet.circleFramePct!.width}% h ${packet.circleFramePct!.height}% of the frame.`
+        : "I did not draw a circle — use the whole frame.",
+      crop
+        ? `Fetch it yourself: kiru_get_frame { timeSec: ${packet.timelineSec}, crop: ${JSON.stringify(crop)} } (add rendered: true for the edited look).`
+        : `Fetch it yourself: kiru_get_frame { timeSec: ${packet.timelineSec} }.`,
+      "Propose a plain-English plan + dry-run diff touching only what's needed. Nothing changes until I approve. No video generation — my footage only.",
+      "",
+      JSON.stringify(packet, null, 2),
+    ].join("\n");
+    void navigator.clipboard?.writeText(text)
+      .then(() => { setCircleCopied(true); setStatus("Circle-It packet copied — paste it to your AI (MCP: npm run mcp)"); })
+      .catch(() => setStatus(text));
+  };
+  const circlePoint = (e: { clientX: number; clientY: number; currentTarget: HTMLElement }) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(100, ((e.clientX - r.left) / Math.max(1, r.width)) * 100)),
+      y: Math.max(0, Math.min(100, ((e.clientY - r.top) / Math.max(1, r.height)) * 100)),
+    };
+  };
+  const circleDrawStart = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (circleDrawingRef.current) return; // paired pointer+mouse press
+    circleDrawingRef.current = true;
+    setCircleCopied(false);
+    const p = circlePoint(e);
+    setCircleStrokes((s) => [...s, [p]]);
+  };
+  const circleDrawMove = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    if (!circleDrawingRef.current) return;
+    const p = circlePoint(e);
+    setCircleStrokes((s) => {
+      if (s.length === 0) return s;
+      const last = s[s.length - 1];
+      const prev = last[last.length - 1];
+      if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) < 0.6) return s;
+      return [...s.slice(0, -1), [...last, p]];
+    });
+  };
+  const circleDrawEnd = () => { circleDrawingRef.current = false; };
 
   return (
     <div className="app" ref={appRef} tabIndex={-1} onClick={() => { if (openMenu) setOpenMenu(null); }}>
@@ -4148,67 +4462,56 @@ export default function App() {
         </div>
       </header>
 
-      {/* Tool tabs */}
-      <div className="tool-tabs">
-        {(["media", "effects", "transitions", "titles", "audio"] as LeftTab[]).map((t) => (
-          <button
-            key={t}
-            className={leftTab === t ? "tool-tab active" : "tool-tab"}
-            onClick={() => setLeftTab(t)}
-          >
-            {t[0].toUpperCase() + t.slice(1)}
-          </button>
-        ))}
-      </div>
-
       <div className="main">
-        {/* Left panel */}
+        {/* Left panel — content follows the bottom mode bar, the ONE
+            navigation system (Cut=Media, Edit=Effects/Cuts, Color=Media,
+            Sound=Audio, AI=Titles). No panel-local tab row. */}
         <aside className="left-panel">
           {leftTab === "media" && (
             <>
               <div className="media-col">
-                {showQuickStart && (
-                  <div className="templates-block quick-start">
-                    <span className="muted small">Quick start: add, cut, export.</span>
-                    <button className="small-btn" onClick={() => { setShowQuickStart(false); try { localStorage.setItem("kiru-quick-start", "hidden"); } catch { /* ignore */ } }}>Hide</button>
+                <div className="media-row1">
+                  <div className="bin-chips">
+                    {([["all", "All", bin.length], ["video", "Video", videoBin.length], ["audio", "Audio", audioBin.length]] as const).map(([key, label, count]) => (
+                      <button
+                        key={key}
+                        className={treeFilter === key ? "bin-chip active" : "bin-chip"}
+                        onClick={() => setTreeFilter(key)}
+                        title={`${label} (${count})`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <button className="small-btn add-media-btn" onClick={importClips} aria-label="Add media" data-tip="Add media"><span className="add-plus" aria-hidden="true">+</span> Add</button>
+                </div>
+                {showTemplates && (
+                  <div className="templates-block">
+                    {TEMPLATES.map((t) => (
+                      <button
+                        key={t.id}
+                        className="template-row"
+                        onClick={() => loadTemplate(t.id)}
+                      >
+                        <span className="template-label">{t.label}</span>
+                        <span className="muted small">{armedTemplate === t.id ? "Click again to replace timeline" : t.desc}</span>
+                      </button>
+                    ))}
                   </div>
                 )}
-                <div className="templates-block">
-                  <button className="templates-toggle" onClick={() => setShowTemplates((s) => !s)}>
-                    <span className="panel-title">TEMPLATES ({TEMPLATES.length})</span>
-                    <span className="muted small">{showTemplates ? "▾ hide" : "▸ show"}</span>
+                <div className="search-row">
+                  <input
+                    className="search-input"
+                    type="text"
+                    placeholder="Search…"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                  <button className="bin-chip templates-chip" onClick={() => setShowTemplates((s) => !s)} aria-expanded={showTemplates}>
+                    Templates {showTemplates ? "▾" : "▸"}
                   </button>
-                  {showTemplates && TEMPLATES.map((t) => (
-                    <button
-                      key={t.id}
-                      className="template-row"
-                      onClick={() => loadTemplate(t.id)}
-                    >
-                      <span className="template-label">{t.label}</span>
-                      <span className="muted small">{armedTemplate === t.id ? "Click again to replace timeline" : t.desc}</span>
-                    </button>
-                  ))}
+                  <button className="small-btn media-audio-btn" onClick={importAudio} aria-label="Add audio" data-tip="Add an audio file"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v11"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="15" r="3"/></svg><span aria-hidden="true">+</span></button>
                 </div>
-                <div className="bin-chips">
-                  {([["all", `All ${bin.length}`], ["video", `Video ${videoBin.length}`], ["audio", `Audio ${audioBin.length}`]] as const).map(([key, label]) => (
-                    <button
-                      key={key}
-                      className={treeFilter === key ? "bin-chip active" : "bin-chip"}
-                      onClick={() => setTreeFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  className="search-input"
-                  type="text"
-                  placeholder="Search media…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-                <button className="wide-btn" onClick={importClips}>+ Add video…</button>
-                <button className="wide-btn" onClick={importAudio}>+ Add audio…</button>
                 <div className="media-grid">
                   {filteredBin.map((b) => (
                     <BinItem key={b.id} bin={b} mediaUrl={mediaUrl} onAdd={addBinToTimeline} fmtDur={fmtDur} colors={binColorMap[b.id]} />
@@ -4217,20 +4520,25 @@ export default function App() {
                     <div className="muted small">Nothing in this bin yet.</div>
                   )}
                 </div>
-                <div className="bin-hint muted">Click a clip to add it to the timeline.</div>
+                <div className="bin-hint muted">{showQuickStart ? "Quick start: add, cut, export." : "Click a clip to add it."}</div>
+                <div className="project-card">
+                  <div className="look-row"><span>Timeline</span><strong>{project?.clips.length ?? 0} clips · {timecode(total)}</strong></div>
+                  <div className="look-row"><span>Canvas</span><strong>{aspect}</strong></div>
+                  <div className="look-row"><span>Selected</span><strong>{selected?.label ?? "None"}</strong></div>
+                </div>
               </div>
             </>
           )}
           {leftTab === "effects" && (
             <div className="tab-pane">
-              <div className="panel-title">EFFECTS</div>
+              <div className="panel-title">Effects</div>
               {selected ? (
                 <>
                   <div className="muted small" style={{ marginTop: 6 }} data-tip={`Filters are per-clip, on ${selected.label}. Motion looks replace its keyframes — click twice to confirm.`}>
                     Click a look or filter to apply.
                   </div>
-                  <div className="panel-title" style={{ marginTop: 6 }}>SHOT LOOKS</div>
-                  <div className="preset-row" style={{ marginTop: 6 }}>
+                  <div className="panel-title" style={{ marginTop: 6 }}>Shot looks</div>
+                  <div className="preset-row shot-grid" style={{ marginTop: 6 }}>
                     {SHOT_PRESETS.map((sp) => (
                       <button
                         key={sp.id}
@@ -4254,11 +4562,11 @@ export default function App() {
                           setStatus(`${sp.label} applied to ${selected.label} — replaced its ${replaced}. Undo brings the old look back`);
                         }}
                       >
-                        {armedShot?.id === sp.id && armedShot.clipId === selected.id ? `${sp.label}?` : sp.label}
+                        {armedShot?.id === sp.id && armedShot.clipId === selected.id ? `${sp.label}?` : sp.label.replace(" reveal", "").replace(" feel", "").replace(" light", "").replace(" pop", "")}
                       </button>
                     ))}
                   </div>
-                  <div className="panel-title" style={{ marginTop: 6 }}>FILTERS</div>
+                  <div className="panel-title" style={{ marginTop: 6 }}>Filters</div>
                   <div className="filter-grid">
                     {Object.entries(FILTERS).map(([name, f]) => {
                       const active = (selected.filter ?? selected.preset) === name;
@@ -4266,11 +4574,11 @@ export default function App() {
                         <button
                           key={name}
                           className={active ? "filter-card active" : "filter-card"}
-                          style={active ? { borderColor: f.accent } : {}}
+                          style={active ? { borderColor: "#c6f24e" } : {}}
                           onClick={() => patchSelected({ filter: name, preset: name in PRESETS ? name : selected.preset })}
                         >
                           <FilterSwatch bin={selectedBin} mediaUrl={mediaUrl} grade={f.grade} swatch={f.swatch} />
-                          <span className="filter-name">{name}</span>
+                          <span className="filter-name">{name === "SLICE OF LIFE" ? "Slice of Life" : name.charAt(0) + name.slice(1).toLowerCase()}</span>
                           <span className="filter-desc">{f.label.includes(" — ") ? f.label.split(" — ").slice(1).join(" — ") : f.label}</span>
                         </button>
                       );
@@ -4295,7 +4603,7 @@ export default function App() {
           )}
           {leftTab === "transitions" && (
             <div className="tab-pane">
-              <div className="panel-title">TRANSITIONS</div>
+              <div className="panel-title">Transitions</div>
               <div className="muted small" style={{ marginTop: 6 }}>
                 A transition plays across the cut into a clip. Dissolve, wipe, zoom and blur overlap the previous clip; “Fade to black” fades the incoming clip in from black. Play across a cut to see it in the Program monitor.
               </div>
@@ -4365,10 +4673,10 @@ export default function App() {
           )}
           {leftTab === "titles" && (
             <div className="tab-pane">
-              <div className="panel-title">TITLES</div>
+              <div className="panel-title">Titles</div>
               {/* Round 4: auto captions — faster-whisper, local + free. */}
               <div className="ai-panel">
-                <div className="panel-title">AUTO CAPTIONS</div>
+                <div className="panel-title">Auto captions</div>
                 <div className="muted small">
                   Transcribes speech on this machine — local, no upload, no account. First use downloads a model: Fast 75 MB or Better accuracy 145 MB.
                 </div>
@@ -4385,7 +4693,7 @@ export default function App() {
                   </select>
                 </label>
                 {capSource === "clip" && selected && !(project?.bin.find((b) => b.id === selected.binId)?.hasAudio) && (
-                  <div className="muted small" style={{ color: "#ffb020" }}>
+                  <div className="muted small" style={{ color: "rgba(255,255,255,0.55)" }}>
                     This clip has no audio stream — the bundled clips have none. Pick an A1 audio clip or choose a file.
                   </div>
                 )}
@@ -4417,7 +4725,7 @@ export default function App() {
                 {capNote && <div className="muted small" style={{ marginTop: 6 }}>{capNote}</div>}
                 {selected && (selected.autoCaptions ?? []).length > 0 && (
                   <div style={{ marginTop: 10 }}>
-                    <div className="panel-title">AUTO CAPTIONS — {selected.label}</div>
+                    <div className="panel-title">Auto captions — {selected.label}</div>
                     {selected.autoCaptionsStale && (
                       <div className="cue-stale-warn">
                         <div>
@@ -4501,9 +4809,84 @@ export default function App() {
               )}
             </div>
           )}
+          {leftTab === "ai" && (
+            <div className="tab-pane ai-pane">
+              <div className="media-head-title">AI edit</div>
+              <div className="muted small ai-lede">Describe the edit. Your AI reads this timeline over MCP and proposes a diff — nothing changes until you approve.</div>
+              <div className="ai-prompt-pill">
+                <span className="ai-dot" aria-hidden="true" />
+                <input
+                  type="text"
+                  placeholder="Make the hook pop…"
+                  value={aiPrompt}
+                  onChange={(e) => { setAiPrompt(e.target.value); setAiCopied(false); }}
+                  onKeyDown={(e) => { if (e.key === "Enter") copyAiPrompt(); }}
+                  aria-label="Describe the edit for the AI"
+                />
+                <button
+                  className="ai-send"
+                  onClick={copyAiPrompt}
+                  aria-label="Copy prompt and timeline context for your AI"
+                  data-tip="Copy prompt + context for your AI"
+                >
+                  {aiCopied ? (
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>
+                  ) : (
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                  )}
+                </button>
+              </div>
+              {aiCopied && <div className="ai-copied-note" role="status">Copied — paste it to your AI.</div>}
+              <div className="ai-context">
+                <span className="ai-chip">{project?.clips.length ?? 0} clips</span>
+                <span className="ai-chip">{timecode(total)}</span>
+                <span className="ai-chip">{selected ? selected.label : "No clip selected"}</span>
+                <span className="ai-chip">{aspect}</span>
+              </div>
+              <div className="ai-examples" aria-label="Example prompts">
+                <div className="ai-example-chips">
+                  {([["Hook pop", "Make the hook pop"], ["Cut dead air", "Cut the dead air"], ["Beat captions", "Captions on the beat"], ["Punch-in drop", "Punch in on the drop"]] as const).map(([label, ex]) => (
+                    <button
+                      key={ex}
+                      className={aiPrompt === ex ? "ai-example active" : "ai-example"}
+                      title={ex}
+                      onClick={() => { setAiPrompt(ex); setAiCopied(false); }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="ai-plan">
+                <div className="panel-title">How it runs</div>
+                <ol>
+                  <li>AI reads the timeline via MCP.</li>
+                  <li>Plain-English plan + diff first.</li>
+                  <li>You approve — undo ready.</li>
+                </ol>
+                <div className="muted small">
+                  {aiStatus
+                    ? `${aiStatus.runningJobs}/${aiStatus.maxConcurrent} AI jobs running on this machine.`
+                    : sidecar?.python
+                      ? "Local AI helper is ready (auto captions, background removal)."
+                      : "Connect an AI over MCP to run edits — no generation, your footage only."}
+                </div>
+                <code className="ai-cmd">npm run mcp</code>
+                <div className="ai-actions">
+                  <button
+                    className="small-btn"
+                    onClick={copyAiPrompt}
+                  >
+                    {aiCopied ? "Copied" : "Copy prompt + context"}
+                  </button>
+                  <button className="small-btn" onClick={() => setLeftTab("titles")}>Auto captions</button>
+                  <button className="small-btn" onClick={enterCircleMode} data-tip="Pause, circle the thing on the frame, one line">Circle it</button>
+                </div>
+              </div>
+            </div>
+          )}
           {leftTab === "audio" && (
             <div className="tab-pane">
-              <div className="panel-title">AUDIO</div>
               <button className="wide-btn" style={{ marginTop: 8 }} onClick={importAudio}>+ Add audio…</button>
               <div className="muted small" style={{ marginTop: 6 }}>
                 {audioClips.length === 0
@@ -4525,7 +4908,7 @@ export default function App() {
                           seek(a.start);
                         }}
                       >
-                        <span className="color-chip" style={{ background: a.color }} />
+                        <span className="color-chip" style={{ background: "#c6f24e" }} />
                         <span className="audio-row-label">{a.label}</span>
                         <span className="muted small">{a.start.toFixed(1)}s · {a.duration.toFixed(1)}s · vol {Math.round((a.volume ?? 1) * 100)}%</span>
                         <input
@@ -4571,6 +4954,7 @@ export default function App() {
 
         {/* Program monitor */}
         <section className="program-col">
+          <div className={aspect === "9:16" ? "stage-col stage-916" : "stage-col"}>
           <div className={aspect === "9:16" ? "preview-wrap aspect-916" : "preview-wrap"} ref={monitorRef}>
             {activeClip && (
               <AspectBackdrop
@@ -4730,6 +5114,93 @@ export default function App() {
                     checkerboard so the removed background reads as
                     transparent. Covers the monitor until closed or a
                     seek lands. */}
+                {selected && activeClip && selected.id === activeClip.id && (
+                <div className="sel-frame" aria-hidden="true">
+                  <span className="sel-corner tl" /><span className="sel-corner tr" />
+                  <span className="sel-corner bl" /><span className="sel-corner br" />
+                  <span className="sel-edge top" /><span className="sel-edge bottom" />
+                  <span className="sel-edge left" /><span className="sel-edge right" />
+                </div>
+                )}
+                {circleMode && (
+                  <>
+                    <div
+                      className="circle-layer"
+                      role="application"
+                      aria-label="Draw a circle or arrow on the paused frame"
+                      onPointerDown={circleDrawStart}
+                      onMouseDown={circleDrawStart}
+                      onPointerMove={circleDrawMove}
+                      onMouseMove={circleDrawMove}
+                      onPointerUp={circleDrawEnd}
+                      onMouseUp={circleDrawEnd}
+                      onMouseLeave={circleDrawEnd}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                        {circleStrokes.map((stroke, i) => (
+                          <polyline
+                            key={i}
+                            points={stroke.map((p) => `${p.x},${p.y}`).join(" ")}
+                            fill="none"
+                            stroke="#c6f24e"
+                            strokeWidth={3}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            vectorEffect="non-scaling-stroke"
+                            style={{ filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.65))" }}
+                          />
+                        ))}
+                        {circleBbox && (
+                          <rect
+                            x={circleBbox.x} y={circleBbox.y}
+                            width={circleBbox.w} height={circleBbox.h}
+                            fill="none" stroke="rgba(255,255,255,0.55)"
+                            strokeWidth={1} strokeDasharray="4 3"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        )}
+                      </svg>
+                      {circleStrokes.length === 0 && (
+                        <span className="circle-hint">Draw a circle around the thing</span>
+                      )}
+                    </div>
+                    <div className="circle-bar" onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
+                      <span className="ai-dot" aria-hidden="true" />
+                      <input
+                        type="text"
+                        placeholder="Type one line for your AI…"
+                        value={circlePrompt}
+                        onChange={(e) => { setCirclePrompt(e.target.value); setCircleCopied(false); }}
+                        onKeyDown={(e) => { if (e.key === "Enter") copyCirclePacket(); if (e.key === "Escape") setCircleMode(false); }}
+                        aria-label="One line for the AI about the circled thing"
+                      />
+                      <button
+                        className="circle-tool"
+                        disabled={circleStrokes.length === 0}
+                        onClick={() => { setCircleStrokes((s) => s.slice(0, -1)); setCircleCopied(false); }}
+                        data-tip="Undo last stroke"
+                      >Undo</button>
+                      <button
+                        className="circle-tool"
+                        disabled={circleStrokes.length === 0}
+                        onClick={() => { setCircleStrokes([]); setCircleCopied(false); }}
+                        data-tip="Clear all strokes"
+                      >Clear</button>
+                      <button className="circle-send" onClick={copyCirclePacket} data-tip="Copy the circle + prompt for your AI">
+                        {circleCopied ? "Copied" : "Copy for AI"}
+                      </button>
+                      <button className="circle-tool" onClick={() => setCircleMode(false)} data-tip="Leave Circle-It">Done</button>
+                    </div>
+                  </>
+                )}
+                {!previewPhGone && activeClip && (
+                  <div className="preview-ph" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="3.5"/><path d="M10.2 9.3l4.8 2.7-4.8 2.7z" fill="currentColor" stroke="none"/></svg>
+                    <span className="preview-ph-name">{activeClip.label}</span>
+                    <span className="preview-ph-sub">Loading preview…</span>
+                  </div>
+                )}
                 {cutout && (
                   <div className="cutout-overlay">
                     {/* The frame is shown through the SAME transform the
@@ -4766,6 +5237,12 @@ export default function App() {
               {videoError && (
                 <div className="video-error">{videoError}</div>
               )}
+              {selected && !circleMode && (
+                <div className="clip-actions" aria-label="Clip actions">
+                  <button onClick={enterCircleMode} data-tip="Pause, circle the thing, one line for the AI">Circle it</button>
+                  <button onClick={() => setLeftTab("titles")}>Auto captions</button>
+                </div>
+              )}
             </div>
           </div>
           <input
@@ -4776,26 +5253,29 @@ export default function App() {
             max={total}
             step={1 / FPS}
             defaultValue={0}
-            style={{ background: "linear-gradient(to right, #ff6b2c 0%, #262626 0%)" }}
-            onChange={(e) => { pauseNow(); seek(parseFloat(e.target.value), { coalesce: true }); }}
+            style={{ background: "linear-gradient(to right, #c6f24e 0%, #3a4034 0%)" }}
+            onChange={(e) => { pauseNow(); seek(snapToBeat(parseFloat(e.target.value), 0.15), { coalesce: true }); }}
             onMouseDown={(e) => {
               const r = (e.currentTarget as HTMLInputElement).getBoundingClientRect();
               if (r.width > 0 && totalRef.current > 0) {
                 pauseNow();
-                seek(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * totalRef.current);
+                seek(snapToBeat(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * totalRef.current, (10 / r.width) * totalRef.current));
               }
             }}
           />
+          </div>
           <div className="transport">
             <span className="timecode tc-now" ref={tcRef}>00:00:00</span>
             <div className="transport-btns">
-              <button onClick={() => seek(0)} data-tip="Go to start">|◄</button>
-              <button onClick={() => frameStep(-1)} data-tip="Previous frame">−1</button>
-              <button className="play-btn" onClick={() => { if (playingRef.current) pauseNow(); else startPlayback(); }} data-tip="Play / pause (Space)">
-                {playing ? "❚❚" : "▶"}
+              <button onClick={() => seek(0)} data-tip="Go to start" aria-label="Go to start"><svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14L9.5 12z"/></svg></button>
+              <button onClick={() => frameStep(-1)} data-tip="Previous frame" aria-label="Previous frame"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+              <button className="play-btn" onClick={() => { if (playingRef.current) pauseNow(); else startPlayback(); }} data-tip="Play / pause (Space)" aria-label="Play or pause">
+                {playing
+                  ? <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>
+                  : <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9z"/></svg>}
               </button>
-              <button onClick={() => frameStep(1)} data-tip="Next frame">+1</button>
-              <button onClick={() => seek(total)} data-tip="Go to end">►|</button>
+              <button onClick={() => frameStep(1)} data-tip="Next frame" aria-label="Next frame"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M9 5l7 7-7 7"/></svg></button>
+              <button onClick={() => seek(total)} data-tip="Go to end" aria-label="Go to end"><svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l10.5-7z"/></svg></button>
             </div>
             <span className="timecode">{timecode(total)}</span>
             <button className="small-btn" onClick={() => { const nextMuted = !muted; setMuted(nextMuted); mutedRef.current = nextMuted; const av = activeVideo(); if (av) av.muted = nextMuted; const sv = standbyVideo(); if (sv && incomingRef.current) sv.muted = nextMuted; }}>
@@ -4810,16 +5290,16 @@ export default function App() {
         <aside
           className="inspector"
           ref={inspectorRef}
-          onScroll={(e) => { inspScrollRef.current = (e.currentTarget as HTMLElement).scrollTop; }}
+          onScroll={(e) => { const st = (e.currentTarget as HTMLElement).scrollTop; inspScrollRef.current = st; setInspScrolled((v) => (v === st > 4 ? v : st > 4)); }}
         >
-          <div className="insp-tabs">
-            {(["inspector", "color", "audio", "perf"] as InspTab[]).map((t) => (
+          <div className={inspScrolled ? "insp-tabs scrolled" : "insp-tabs"}>
+            {(["inspector", "perf"] as InspTab[]).map((t) => (
               <button
                 key={t}
                 className={inspectorTab === t ? "insp-tab active" : "insp-tab"}
                 onClick={() => setInspectorTab(t)}
               >
-                {t[0].toUpperCase() + t.slice(1)}
+                {t === "perf" ? "Speed" : t[0].toUpperCase() + t.slice(1)}
               </button>
             ))}
           </div>
@@ -4828,24 +5308,23 @@ export default function App() {
               {selected ? (
                 <>
                   <div className="clip-name">
-                    <span className="color-chip" style={{ background: selected.color ?? "#ff6b2c" }} data-tip={`Clip colour ${selected.color ?? "#ff6b2c"}`} />
+                    <span className="color-chip" style={{ background: "#c6f24e" }} data-tip="Selected clip" />
                     {selected.label}
                   </div>
                   <div className="muted small">{selectedBin ? `${selectedBin.width}×${selectedBin.height} · ${selectedBin.fps} fps · ${selectedBin.duration.toFixed(1)}s` : "Source unknown"}{selectedBin && !selectedBin.hasAudio ? " · no audio" : ""}</div>
-                  <Section title="Transform" open={openSec.transform} onToggle={() => setOpenSec((s) => ({ ...s, transform: !s.transform }))} tip="Position, scale and anchor apply in preview and in export. Rotation is preview only.">
+                  <Section title="Transform" open={openSec.transform} onToggle={() => setOpenSec((s) => ({ ...s, transform: !s.transform }))} tip="Position, scale, rotation and anchor apply in preview and in export.">
                     <div className="grid-2">
-                      <NumField label={selectedKfObj ? "Kf Pos X %" : "Pos X %"} tip={selectedKfObj ? "Keyframe Position X %" : "Position X %"} value={round1(selectedKfObj ? selectedKfObj.x : num(selected, "posX", 0))} min={-50} max={50} onChange={(v) => { if (selectedKfObj && selectedKf !== null) patchKeyframe(selectedKf, { x: v }); else patchSelected({ posX: v }); }} />
-                      <NumField label={selectedKfObj ? "Kf Pos Y %" : "Pos Y %"} tip={selectedKfObj ? "Keyframe Position Y %" : "Position Y %"} value={round1(selectedKfObj ? selectedKfObj.y : num(selected, "posY", 0))} min={-50} max={50} onChange={(v) => { if (selectedKfObj && selectedKf !== null) patchKeyframe(selectedKf, { y: v }); else patchSelected({ posY: v }); }} />
-                      <NumField label="Scale X %" tip="Scale X %" value={num(selected, "scaleX", 100)} min={50} max={200} onChange={(v) => patchSelected({ scaleX: v })} />
-                      <NumField label="Scale Y %" tip="Scale Y %" value={num(selected, "scaleY", 100)} min={50} max={200} onChange={(v) => patchSelected({ scaleY: v })} />
-                      <NumField label="Rotation °" tip="Rotation — preview only" value={num(selected, "rotation", 0)} min={-180} max={180} onChange={(v) => patchSelected({ rotation: v })} />
-                      <span className="muted small transform-note">preview only</span>
+                      <NumField label={selectedKfObj ? "Keyframe X" : "Position X"} tip={selectedKfObj ? "Keyframe Position X %" : "Position X %"} value={round1(selectedKfObj ? selectedKfObj.x : num(selected, "posX", 0))} min={-50} max={50} onChange={(v) => { if (selectedKfObj && selectedKf !== null) patchKeyframe(selectedKf, { x: v }); else patchSelected({ posX: v }); }} />
+                      <NumField label={selectedKfObj ? "Keyframe Y" : "Position Y"} tip={selectedKfObj ? "Keyframe Position Y %" : "Position Y %"} value={round1(selectedKfObj ? selectedKfObj.y : num(selected, "posY", 0))} min={-50} max={50} onChange={(v) => { if (selectedKfObj && selectedKf !== null) patchKeyframe(selectedKf, { y: v }); else patchSelected({ posY: v }); }} />
+                      <NumField label="Scale X" tip="Scale X %" value={num(selected, "scaleX", 100)} min={50} max={200} onChange={(v) => patchSelected({ scaleX: v })} />
+                      <NumField label="Scale Y" tip="Scale Y %" value={num(selected, "scaleY", 100)} min={50} max={200} onChange={(v) => patchSelected({ scaleY: v })} />
+                      <NumField label="Rotation" tip="Rotation" value={num(selected, "rotation", 0)} min={-180} max={180} onChange={(v) => patchSelected({ rotation: v })} />
                     </div>
                     <details className="anchor-details">
-                      <summary>Anchor</summary>
+                      <summary><span>Anchor</span><span className="section-chev anchor-chev" aria-hidden="true">⌄</span></summary>
                       <div className="grid-2">
-                        <NumField label="Anchor X %" value={num(selected, "anchorX", 50)} min={0} max={100} onChange={(v) => patchSelected({ anchorX: v })} />
-                        <NumField label="Anchor Y %" value={num(selected, "anchorY", 50)} min={0} max={100} onChange={(v) => patchSelected({ anchorY: v })} />
+                        <NumField label="Anchor X" value={num(selected, "anchorX", 50)} min={0} max={100} onChange={(v) => patchSelected({ anchorX: v })} />
+                        <NumField label="Anchor Y" value={num(selected, "anchorY", 50)} min={0} max={100} onChange={(v) => patchSelected({ anchorY: v })} />
                       </div>
                     </details>
                     {selectedKfObj && (
@@ -5157,17 +5636,50 @@ export default function App() {
             </>
           )}
           {inspectorTab === "color" && (
+            <div className="insp-mode-head">Color</div>
+          )}
+          {inspectorTab === "color" && (
             <>
-              <div className="panel-title">COLOR</div>
-              <div style={{ marginTop: 8 }}>{colorSliders}</div>
-              <div className="muted small" style={{ marginTop: 8 }}>
-                Grades are per-clip. The preset grade stays underneath these sliders.
+              <div className="color-pane">{colorSliders}
+                {selected && (
+                  <div className="color-filters">
+                    <div className="panel-title">Filter</div>
+                    <div className="color-filter-strip">
+                      {Object.entries(FILTERS).map(([name, f]) => {
+                        const active = (selected.filter ?? selected.preset) === name;
+                        const label = name === "SLICE OF LIFE" ? "Slice of Life" : name.charAt(0) + name.slice(1).toLowerCase();
+                        return (
+                          <button
+                            key={name}
+                            className={active ? "color-filter-chip active" : "color-filter-chip"}
+                            title={f.label}
+                            onClick={() => patchSelected({ filter: name, preset: name in PRESETS ? name : selected.preset })}
+                          >
+                            <span className="color-filter-dot" style={{ background: f.swatch }} aria-hidden="true" />
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                {selected && (
+                  <div className="look-card">
+                    <div className="look-row"><span>Filter</span><strong>{(selected.filter ?? selected.preset) === "SLICE OF LIFE" ? "Slice of Life" : (selected.filter ?? selected.preset).charAt(0) + (selected.filter ?? selected.preset).slice(1).toLowerCase()}</strong></div>
+                    <div className="look-row"><span>Overlay</span><strong>{selected.overlay || "None"}</strong></div>
+                    <div className="look-row"><span>Clip</span><strong>{selected.label} · {clipDuration(selected).toFixed(1)}s</strong></div>
+                    <button className="small-btn" onClick={() => { setLeftTab("effects"); setInspectorTab("inspector"); }}>Change look in Edit</button>
+                  </div>
+                )}
               </div>
             </>
           )}
           {inspectorTab === "audio" && (
+            <div className="insp-mode-head">Sound</div>
+          )}
+          {inspectorTab === "audio" && (
             <>
-              <div className="panel-title">AUDIO</div>
+              <div className="panel-title">Audio</div>
               <div className="muted small" style={{ marginTop: 6 }}>
                 {audioClips.length === 0
                   ? "No audio clips on the timeline yet — the bundled video clips have no audio stream."
@@ -5188,7 +5700,7 @@ export default function App() {
                           seek(a.start);
                         }}
                       >
-                        <span className="color-chip" style={{ background: a.color }} />
+                        <span className="color-chip" style={{ background: "#c6f24e" }} />
                         <span className="audio-row-label">{a.label}</span>
                         <span className="muted small">{a.start.toFixed(1)}s · {a.duration.toFixed(1)}s · vol {Math.round((a.volume ?? 1) * 100)}%</span>
                         <input
@@ -5264,12 +5776,12 @@ export default function App() {
           {/* Round 4 Part B — Performance panel (VANTAGE phases 2-7). */}
           {inspectorTab === "perf" && (
             <>
-              <div className="panel-title">PERFORMANCE</div>
+              <div className="panel-title">Performance</div>
               <div className="muted small" style={{ marginTop: 6 }}>
                 Measured on this machine, not assumed. Proxies are preview-only — exports always use the originals.
               </div>
               <div className="perf-group">
-                <div className="panel-title">ADAPTIVE PREVIEW</div>
+                <div className="panel-title">Adaptive preview</div>
                 <div className="muted small">
                   {adaptiveModeText(adaptiveMode)}
                   {" "}When playback runs slow it steps down on its own; when playback recovers it steps back up. Pausing resets it to Full.
@@ -5285,7 +5797,7 @@ export default function App() {
                 </label>
               </div>
               <div className="perf-group">
-                <div className="panel-title">HARDWARE</div>
+                <div className="panel-title">Hardware</div>
                 <div className="muted small">
                   {hwaccel
                     ? hwaccel.available
@@ -5308,7 +5820,7 @@ export default function App() {
                 <div className="muted small">2 matches this machine's CPU share; more threads do not help here.</div>
               </div>
               <div className="perf-group">
-                <div className="panel-title">EDITING PROXIES</div>
+                <div className="panel-title">Editing proxies</div>
                 <label className="field">Proxy quality (preview only)
                   <select
                     value={perfSettings.proxyQuality}
@@ -5333,7 +5845,7 @@ export default function App() {
                 </div>
               </div>
               <div className="perf-group">
-                <div className="panel-title">CACHES</div>
+                <div className="panel-title">Caches</div>
                 <NumField label="Frame cache MB" value={perfSettings.cacheMaxMb} min={8} max={1024} onChange={(v) => void savePerf({ ...perfSettings, cacheMaxMb: v })} />
                 <NumField label="Frame cache entries" value={perfSettings.cacheMaxFrames} min={8} max={1024} onChange={(v) => void savePerf({ ...perfSettings, cacheMaxFrames: v })} />
                 <div style={{ marginTop: 6 }}>
@@ -5347,7 +5859,7 @@ export default function App() {
                 <div className="muted small" style={{ marginTop: 6 }}>Standby preview releases after 8s paused; caches release after 60s idle.</div>
               </div>
               <div className="perf-group">
-                <div className="panel-title">AI RESOURCES</div>
+                <div className="panel-title">AI resources</div>
                 <div className="muted small">
                   {aiStatus
                     ? `${aiStatus.runningJobs}/${aiStatus.maxConcurrent} AI job(s) running · ${aiStatus.usedMb}/${aiStatus.budgetMb} MB model memory${aiStatus.models.length > 0 ? ` · loaded: ${aiStatus.models.map((m) => `${m.model} (x${m.refcount})`).join(", ")}` : " · no models loaded"}`
@@ -5361,7 +5873,7 @@ export default function App() {
                 </div>
               </div>
               <div className="perf-group">
-                <div className="panel-title">LIVE STATS</div>
+                <div className="panel-title">Live stats</div>
                 <div className="muted small">
                   {perfStats
                     ? `App RAM ${perfStats.appRssMb} MB · system free ${perfStats.sysAvailableMb} MB of ${perfStats.sysTotalMb} MB · media connections ${perfStats.mediaConns} · HW accel ${perfStats.hwaccel}`
@@ -5382,9 +5894,20 @@ export default function App() {
         <div className="timeline-head">
           <span className="panel-title">Timeline: {project?.title ?? "Sequence 01"}</span>
           <span className="muted small">
-            {project?.clips.length ?? 0} clips · {total.toFixed(2)}s total
+            {project?.clips.length ?? 0} clips · {timecode(total)} total
           </span>
           <button className="small-btn" onClick={(e) => { splitAtPlayhead(); e.currentTarget.blur(); }}>Split at playhead</button>
+          {beats.length > 0 && (
+            <button
+              className={beatSnap ? "small-btn beat-chip on" : "small-btn beat-chip"}
+              onClick={(e) => { setBeatSnap((v) => !v); e.currentTarget.blur(); }}
+              data-tip="Measured beats from project data — ruler, scrub and clip edges snap to them"
+              aria-pressed={beatSnap}
+            >
+              <span className="beat-diamond" aria-hidden="true" />
+              {beats.length} beats{hasTestBeats ? " · test" : ""} · snap {beatSnap ? "on" : "off"}
+            </button>
+          )}
         </div>
         <div className="tl-body" ref={tlBodyRef}>
           <div
@@ -5479,13 +6002,24 @@ export default function App() {
                 style={{ left: `${hoverPreview.x}px` }}
               />
             )}
+            {total > 0 && starts.slice(1).map((t, i) => (
+              <span key={`cut-${i}`} className="ruler-cut" style={{ left: `${(t / total) * 100}%` }} />
+            ))}
+            {total > 0 && beats.map((b, i) => (
+              <span
+                key={`beat-${i}`}
+                className={beatSnap ? "ruler-beat" : "ruler-beat ruler-beat-off"}
+                style={{ left: `${(b / total) * 100}%` }}
+                title={`Beat at ${timecode(b)}`}
+              />
+            ))}
             {rulerLabels.map((t) => (
               <span
                 key={t}
-                className="ruler-label"
+                className={t >= total ? "ruler-label" : "ruler-label ruler-label-minor"}
                 style={{
                   left: `${(t / total) * 100}%`,
-                  transform: t >= total ? "translateX(-100%)" : "translateX(2px)",
+                  transform: t >= total ? "translateX(calc(-100% - 8px))" : "translateX(-50%)",
                 }}
               >
                 {timecode(t)}
@@ -5493,7 +6027,7 @@ export default function App() {
             ))}
           </div>
           <TrackRow
-            id="v3" name="V3" sub="Titles" locked={trackLock.v3} visible={trackVis.v3}
+            id="v3" name="Titles" sub="V3" locked={trackLock.v3} visible={trackVis.v3}
             onToggleVis={() => toggleTrack("v3", "vis")} onToggleLock={() => toggleTrack("v3", "lock")} cls="tr-v3"
           >
             {trackVis.v3 && (project?.clips ?? []).map((c, i) =>
@@ -5501,7 +6035,7 @@ export default function App() {
                 <div
                   key={c.id}
                   className="tl-block title-block"
-                  style={{ left: `${((starts[i] ?? 0) + c.captionStart) / total * 100}%`, width: `${Math.max(1, (c.captionEnd - c.captionStart) / total * 100)}%`, borderLeftColor: c.color ?? "#ff6b2c", borderTopColor: c.color ?? "#ff6b2c" }}
+                  style={{ left: `${((starts[i] ?? 0) + c.captionStart) / total * 100}%`, width: `${Math.max(1, (c.captionEnd - c.captionStart) / total * 100)}%` }}
                   onClick={() => selectClip(c.id, starts[i] ?? 0, "v3")}
                 >
                   {c.captionText}
@@ -5514,7 +6048,7 @@ export default function App() {
                 <div
                   key={`${c.id}-auto-${cue.start}`}
                   className="tl-block title-block auto-cap-block"
-                  style={{ left: `${((starts[i] ?? 0) + cue.start) / total * 100}%`, width: `${Math.max(1, (cue.end - cue.start) / total * 100)}%`, borderLeftColor: c.color ?? "#ff6b2c", borderTopColor: c.color ?? "#ff6b2c" }}
+                  style={{ left: `${((starts[i] ?? 0) + cue.start) / total * 100}%`, width: `${Math.max(1, (cue.end - cue.start) / total * 100)}%` }}
                   onClick={() => selectClip(c.id, (starts[i] ?? 0) + cue.start, "v3")}
                 >
                   {cue.text}
@@ -5523,7 +6057,7 @@ export default function App() {
             )}
           </TrackRow>
           <TrackRow
-            id="v2" name="V2" sub="Overlays" locked={trackLock.v2} visible={trackVis.v2}
+            id="v2" name="Overlays" sub="V2" locked={trackLock.v2} visible={trackVis.v2}
             onToggleVis={() => toggleTrack("v2", "vis")} onToggleLock={() => toggleTrack("v2", "lock")} cls="tr-v2"
           >
             {trackVis.v2 && (project?.clips ?? []).map((c, i) =>
@@ -5531,7 +6065,7 @@ export default function App() {
                 <div
                   key={c.id}
                   className="tl-block overlay-block"
-                  style={{ left: `${(starts[i] ?? 0) / total * 100}%`, width: `${clipDuration(c) / total * 100}%`, borderTopColor: c.color ? dimColor(c.color) : "#9a9a9a", borderLeftColor: c.color ? dimColor(c.color) : "#9a9a9a" }}
+                  style={{ left: `${(starts[i] ?? 0) / total * 100}%`, width: `${clipDuration(c) / total * 100}%` }}
                   onClick={() => selectClip(c.id, starts[i] ?? 0, "v2")}
                 >
                   {c.overlay}
@@ -5539,43 +6073,12 @@ export default function App() {
               )
             )}
           </TrackRow>
-          {/* Transitions get their own mini-lane so the chips never overlap
-              the V1 block labels (fix #4). */}
-          <div className="tl-track tr-trans">
-            <div className="tl-track-head">
-              <span className="tl-track-name">TR · Transitions</span>
-            </div>
-            <div className="tl-lane" data-track="tr">
-              {(project?.clips ?? []).slice(1).map((c, j) => {
-                const junction = starts[j + 1] ?? 0;
-                const tr = c.transitionIn;
-                return (
-                  <button
-                    key={`trans-${c.id}`}
-                    className={selectedJunction === j + 1 ? "trans-marker trans-marker-sel" : "trans-marker"}
-                    style={{ left: `${total > 0 ? (junction / total) * 100 : 0}%` }}
-                    data-tip={tr ? `${TRANSITION_TYPES.find((x) => x.id === tr.type)?.label ?? tr.type} ${tr.durationSec.toFixed(2)}s into ${c.label} — click to edit` : `Hard cut into ${c.label} — click to add a transition`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedJunction(j + 1);
-                      setSelectedId(c.id);
-                      suppressFollowRef.current = true;
-                      seek(junction);
-                      setLeftTab("transitions");
-                    }}
-                  >
-                    {tr ? TRANSITION_TYPES.find((x) => x.id === tr.type)?.label ?? tr.type : "cut"}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
           <TrackRow
-            id="v1" name="V1" sub="Video 1" locked={trackLock.v1} visible={trackVis.v1}
+            id="v1" name="Video" sub="V1" locked={trackLock.v1} visible={trackVis.v1}
             onToggleVis={() => toggleTrack("v1", "vis")} onToggleLock={() => toggleTrack("v1", "lock")} cls="tr-v1"
           >
             {(project?.clips ?? []).map((c, i) => {
-              const accent = c.color ?? "#ff6b2c";
+              const accent = "#c6f24e";
               const b = project?.bin.find((x) => x.id === c.binId);
               const dur = clipDuration(c);
               // Fix #4: the duration/speed line collides with the label on
@@ -5641,9 +6144,57 @@ export default function App() {
               );
             })}
           </TrackRow>
+          {/* R9d: cut/transition chips sit on the V1 boundaries —
+              no separate Cuts row wasting timeline height. */}
+          <div className="cut-chips" aria-label="Cuts and transitions">
+            {(project?.clips ?? []).slice(1).map((c, j) => {
+              const junction = starts[j + 1] ?? 0;
+              const tr = c.transitionIn;
+              return (
+                <button
+                  key={`trans-${c.id}`}
+                  className={selectedJunction === j + 1 ? "trans-marker cut-chip trans-marker-sel" : "trans-marker cut-chip"}
+                  style={{ left: `calc(112px + (100% - 112px) * ${total > 0 ? junction / total : 0} - 16px)` }}
+                  data-tip={tr ? `${TRANSITION_TYPES.find((x) => x.id === tr.type)?.label ?? tr.type} ${tr.durationSec.toFixed(2)}s into ${c.label} — click to edit` : `Hard cut into ${c.label} — click to add a transition`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedJunction(j + 1);
+                    setSelectedId(c.id);
+                    suppressFollowRef.current = true;
+                    seek(junction);
+                    setLeftTab("transitions");
+                  }}
+                >
+                  {tr ? TRANSITION_TYPES.find((x) => x.id === tr.type)?.label ?? tr.type : "cut"}
+                </button>
+              );
+            })}
+          </div>
+          {selected && (selected.keyframes ?? []).length > 0 && (() => {
+            const selIdx = (project?.clips ?? []).findIndex((c) => c.id === selected.id);
+            const selStart = selIdx >= 0 ? (starts[selIdx] ?? 0) : 0;
+            return (
+              <div className="tl-track tr-kf">
+                <div className="tl-track-head"><span className="tl-track-name kf-lane-name" title={`Motion · Position — ${selected.label}`}>Motion · Position<span className="tl-track-code">{selected.label}</span></span></div>
+                <div className="tl-lane kf-lane">
+                  <span className="kf-lane-line kf-lane-line-full" /><span className="kf-lane-line" style={{ left: `${total > 0 ? (selStart / total) * 100 : 0}%`, width: `${total > 0 ? (clipDuration(selected) / total) * 100 : 0}%` }} />
+                  {(selected.keyframes ?? []).map((k, ki) => (
+                    <button
+                      key={ki}
+                      className={selectedKf === ki ? "kf-diamond kf-diamond-sel" : "kf-diamond"}
+                      style={{ left: `${total > 0 ? ((selStart + k.t) / total) * 100 : 0}%` }}
+                      data-tip={`Keyframe ${ki + 1} at ${k.t.toFixed(2)}s`}
+                      aria-label={`Keyframe ${ki + 1}`}
+                      onClick={() => { setSelectedKf(ki); setOpenSec((sec) => ({ ...sec, motion: true })); }}
+                    />
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
           {hasAudioContent && (
             <TrackRow
-              id="a1" name="A1" sub="Audio" locked={trackLock.a1} visible={trackVis.a1}
+              id="a1" name="Audio" sub="A1" locked={trackLock.a1} visible={trackVis.a1}
               onToggleVis={() => toggleTrack("a1", "vis")} onToggleLock={() => toggleTrack("a1", "lock")} cls="tr-a1"
             >
               {audioClips.map((a) => {
@@ -5658,7 +6209,7 @@ export default function App() {
                   <div
                     key={a.id}
                     className={selectedAudioId === a.id ? "tl-block audio-block selected" : "tl-block audio-block"}
-                    style={{ left: `${Math.min(100, (a.start / total) * 100)}%`, width: `${Math.max(1, Math.min(100 - (a.start / total) * 100, (a.duration / total) * 100))}%`, borderTopColor: a.color, borderLeft: `3px solid ${a.color}` }}
+                    style={{ left: `${Math.min(100, (a.start / total) * 100)}%`, width: `${Math.max(1, Math.min(100 - (a.start / total) * 100, (a.duration / total) * 100))}%` }}
                     onClick={() => {
                       // Fix3 #9: an A1 block is selectable, not just a
                       // seek target — select it, open its row in the
@@ -5672,8 +6223,12 @@ export default function App() {
                     }}
                     data-tip={group.length > 1 ? `Overlaps ${group.length - 1} other audio clip${group.length - 1 === 1 ? "" : "s"}: ${group.filter((g) => g.id !== a.id).map((g) => g.label).join(", ")}` : undefined}
                   >
-                    <div className="tl-block-label" style={{ color: a.color, paddingLeft: group.length > 1 ? `${ovIdx * 14}px` : undefined }}>{a.label}{group.length > 1 ? ` ×${group.length}` : ""}</div>
-                    <div className="tl-block-meta">vol {Math.round((a.volume ?? 1) * 100)}%{((a.audioFadeInSec ?? 0) > 0 || (a.audioFadeOutSec ?? 0) > 0) ? ` · fade ${(a.audioFadeInSec ?? 0).toFixed(1)}/${(a.audioFadeOutSec ?? 0).toFixed(1)}s` : ""}</div>
+                    <span className="wave-strip" aria-hidden="true">{Array.from({ length: 42 }, (_, wi) => {
+                      const seed = Math.sin((wi + 1) * 12.9898 + a.duration * 78.233) * 43758.5453;
+                      const h = 22 + Math.abs(seed - Math.floor(seed)) * 72;
+                      return <span key={wi} style={{ height: `${h}%` }} />;
+                    })}</span>
+                    <div className="tl-block-label audio-label" style={{ paddingLeft: group.length > 1 ? `${ovIdx * 14}px` : undefined }}>{a.label}{group.length > 1 ? ` ×${group.length}` : ""}</div>
                   </div>
                 );
               })}
@@ -5683,7 +6238,7 @@ export default function App() {
                   <div
                     key={c.id}
                     className="tl-block sfx-block"
-                    style={{ left: `${(starts[i] ?? 0) / total * 100}%`, width: `${clipDuration(c) / total * 100}%`, borderTopColor: c.color ?? "#5a9a7a" }}
+                    style={{ left: `${(starts[i] ?? 0) / total * 100}%`, width: `${clipDuration(c) / total * 100}%` }}
                     onClick={() => selectClip(c.id, starts[i] ?? 0, "v1")}
                   >
                     {c.sfx}
@@ -5692,8 +6247,16 @@ export default function App() {
               })}
             </TrackRow>
           )}
+          {total > 0 && beats.map((b, i) => (
+            <div
+              key={`beat-line-${i}`}
+              className={beatSnap ? "beat-line" : "beat-line beat-line-off"}
+              style={{ left: `calc(104px + (100% - 104px) * ${b / total})` }}
+              aria-hidden="true"
+            />
+          ))}
           {total > 0 && (
-            <div className="tl-playhead" ref={markerRef} style={{ left: "calc(110px + (100% - 110px) * 0)" }} />
+            <div className="tl-playhead" ref={markerRef} style={{ left: "calc(112px + (100% - 112px) * 0)" }} />
           )}
         </div>
       </section>
@@ -5743,7 +6306,41 @@ export default function App() {
         </div>
       )}
 
-      {showStatus && (
+      <nav className="modebar" aria-label="Editor modes">
+        <div className="modebar-left" />
+        <div className="mode-seg" role="tablist">
+          {([
+            { id: "cut", label: "Cut", active: leftTab === "media" && inspectorTab === "inspector", go: () => { setLeftTab("media"); setInspectorTab("inspector"); }, d: "M9.5 12.5L20 4M9.5 11.5L20 20" },
+            { id: "edit", label: "Edit", active: (leftTab === "effects" || leftTab === "transitions") && inspectorTab !== "color" && inspectorTab !== "audio", go: () => { setLeftTab("effects"); setInspectorTab("inspector"); }, d: "M4 20l4-1L20 7l-3-3L5 16z" },
+            { id: "color", label: "Color", active: inspectorTab === "color", go: () => { setLeftTab("media"); setInspectorTab("color"); }, d: "M3 7h9M18 7h3M3 12h3M12 12h9M3 17h11M20 17h1" },
+            { id: "sound", label: "Sound", active: leftTab === "audio" || inspectorTab === "audio", go: () => { setLeftTab("audio"); setInspectorTab("audio"); }, d: "M9 18V6l10-2v11" },
+            { id: "ai", label: "AI", active: leftTab === "ai" || leftTab === "titles", go: () => { setLeftTab("ai"); setInspectorTab("inspector"); }, d: "M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" },
+          ] as const).map((m) => (
+            <button key={m.id} role="tab" aria-selected={m.active} className={m.active ? "mode-btn active" : "mode-btn"} onClick={m.go}>
+              {m.id === "ai" ? <span className="ai-dot" aria-hidden="true" /> : (
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d={m.d} />
+                  {m.id === "cut" && (<><circle cx="6" cy="7" r="3" /><circle cx="6" cy="17" r="3" /></>)}
+                  {m.id === "sound" && (<><circle cx="6" cy="18" r="3" /><circle cx="16" cy="15" r="3" /></>)}
+                  {m.id === "color" && (<><circle cx="15" cy="7" r="2.4" /><circle cx="9" cy="12" r="2.4" /><circle cx="17" cy="17" r="2.4" /></>)}
+                </svg>
+              )}
+              {m.label}
+            </button>
+          ))}
+        </div>
+        <div className="modebar-right">
+          <span className="mode-history-pill">History</span>
+          <button className="mode-icon-btn" onClick={undo} data-tip="Undo (Ctrl+Z)" aria-label="Undo">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 016 6v1"/></svg>
+          </button>
+          <button className="mode-icon-btn" onClick={redo} data-tip="Redo (Ctrl+Shift+Z)" aria-label="Redo">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 00-6 6v1"/></svg>
+          </button>
+        </div>
+      </nav>
+
+      {showStatus && (status.trim() !== "" || exp || aspect === "9:16" || adaptiveMode !== "full" || Object.keys(proxyMap).length > 0) && (
         <footer className="statusbar">
           <span className="status-msg" title={status}>{status}</span>
           {/* Fix #3: the 9:16 warning lives here now, not in the menu bar —
@@ -5794,8 +6391,8 @@ function Section({ title, open, onToggle, tip, children }: { title: string; open
   return (
     <div className="insp-section">
       <button className="section-head" onClick={onToggle} data-tip={tip}>
-        <span>{open ? "▾" : "▸"} {title}</span>
-        <span className="section-toggle">{open ? "—" : "+"}</span>
+        <span>{title}</span>
+        <span className={open ? "section-chev open" : "section-chev"} aria-hidden="true">›</span>
       </button>
       {open && <div className="section-body">{children}</div>}
     </div>
@@ -5970,10 +6567,16 @@ function NumField({ label, value, min, max, onChange, tip }: { label: string; va
 }
 
 function SliderField({ label, value, min, max, onChange, suffix, step }: { label: string; value: number; min: number; max: number; onChange: (v: number) => void; suffix?: string; step?: number }) {
+  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0;
+  const zeroPct = min < 0 && max > 0 ? ((0 - min) / (max - min)) * 100 : 0;
+  const lo = Math.min(pct, zeroPct);
+  const hi = Math.max(pct, zeroPct);
   return (
     <label className="slider-field">
       <span className="slider-label">{label}<span className="slider-val">{value.toFixed(step !== undefined && step < 1 ? 2 : 1)}{suffix ?? ""}</span></span>
       <input
+        className="apple-slider"
+        style={{ background: `linear-gradient(to right, rgba(255,255,255,0.16) ${lo}%, #c6f24e ${lo}%, #c6f24e ${hi}%, rgba(255,255,255,0.16) ${hi}%)` }}
         type="range"
         min={min}
         max={max}
@@ -5997,7 +6600,7 @@ function TrackRow({ id, name, sub, locked, visible, onToggleVis, onToggleLock, c
   return (
     <div className={`${locked || !visible ? "tl-track tl-track-dimmed" : "tl-track"}${cls ? ` ${cls}` : ""}`}>
       <div className="tl-track-head">
-        <span className="tl-track-name">{name} · {sub}</span>
+        <span className="tl-track-name">{name} <span className="tl-track-code">{sub}</span></span>
         <span className="tl-track-btns">
           <button
             className={locked ? "track-btn on" : "track-btn"}
@@ -6030,7 +6633,7 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
   onDeleteKf: (i: number) => void;
   locked: boolean;
 }) {
-  const [open, setOpen] = useState((clip.keyframes ?? []).length > 0);
+  const [open, setOpen] = useState((clip.keyframes ?? []).length > 0 && (typeof window === "undefined" || window.innerHeight > 860));
   const kfs = clip.keyframes ?? [];
   // Segment for the graph: selected keyframe -> next; single keyframe -> clip start -> it;
   // no selection with 2+ keyframes -> first segment; last keyframe -> previous segment.
@@ -6049,20 +6652,18 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
   return (
     <div className="insp-section">
       <button className="section-head" onClick={() => setOpen((o) => !o)}>
-        <span>{open ? "▾" : "▸"} Motion {kfs.length > 0 ? `(${kfs.length} keyframe${kfs.length === 1 ? "" : "s"})` : ""}</span>
-        <span className="section-toggle">{open ? "—" : "+"}</span>
+        <span>Motion {kfs.length > 0 ? `(${kfs.length} keyframe${kfs.length === 1 ? "" : "s"})` : ""}</span>
+        <span className={open ? "section-chev open" : "section-chev"} aria-hidden="true">›</span>
       </button>
       {open && (
-        <div className="section-body" onClick={(e) => { if (e.target === e.currentTarget) onSelectKf(null); }}>
+        <div className="section-body motion-body" onClick={(e) => { if (e.target === e.currentTarget) onSelectKf(null); }}>
           <button className="wide-btn" disabled={locked} onClick={onAddKf}>+ Add keyframe at playhead</button>
           {kfs.length > 0 && num(clip, "scaleX", 100) <= 100 && num(clip, "scaleY", 100) <= 100 && !num(clip, "cropL", 0) && !num(clip, "cropR", 0) && !num(clip, "cropT", 0) && !num(clip, "cropB", 0) && (
-            <div className="muted small" style={{ marginBottom: 6, color: "#ffd23f" }}>
-              Tip: at Scale 100% the picture fills the frame, so position keyframes have nowhere to move in export — set Scale X/Y above 100% (or add a crop) to see the move. Preview still shows it.
-            </div>
+            <details className="insp-footnote">
+              <summary>Motion note: at 100% scale, position won&apos;t move in export. <span className="footnote-more">More</span></summary>
+              <div>Set Scale X/Y above 100% (or add a crop) to see the move in export. Preview still shows it. With no keyframe selected, Position edits stay static.</div>
+            </details>
           )}
-          <div className="muted small" style={{ marginBottom: 6 }} data-tip="Moving the playhead then changing Position X/Y with no keyframe selected edits the clip's static position — it never moves a keyframe. Only edits while a keyframe is selected touch keyframes.">
-            No keyframe selected: Position edits stay static.
-          </div>
           {kfs.length === 0 && (
             <div className="muted small">No keyframes yet — add one at the playhead to animate Position over time.</div>
           )}
@@ -6074,7 +6675,7 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
               data-tip="Click to select this keyframe, then edit its Position X/Y above"
             >
               <span className="kf-time">{k.t.toFixed(2)}s</span>
-              <span className="muted small">x {round1(k.x)}% · y {round1(k.y)}%</span>
+              <span className="muted small kf-pos" title={`Position X ${round1(k.x)}%, Y ${round1(k.y)}%`}>{kfPosLabel(k.x, k.y)}</span>
               <select
                 value={k.easing}
                 onClick={(e) => e.stopPropagation()}
@@ -6104,7 +6705,7 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
           {seg && (
             <div style={{ marginTop: 8 }}>
               <div className="muted small" style={{ marginBottom: 4 }}>
-                Graph — {seg.label} (time →, progress ↑)
+                Graph — {seg.label}
               </div>
               <EasingGraph
                 easing={seg.from ? seg.from.easing : seg.to.easing}
@@ -6117,7 +6718,7 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
                   onPatchKf(seg.startIdx, { easing, cx, cy });
                 }}
               />
-              <div className="preset-row" style={{ marginTop: 6 }}>
+              <div className="preset-row motion-presets" style={{ marginTop: 6 }} title="Easing presets — drag the dot on the graph for a custom curve">
                 {EASING_PRESETS.map((p) => (
                   <button
                     key={p.id}
@@ -6127,9 +6728,6 @@ function MotionSection({ clip, selectedKf, onSelectKf, onAddKf, onPatchKf, onDel
                     {p.label}
                   </button>
                 ))}
-              </div>
-              <div className="muted small" style={{ marginTop: 4 }}>
-                Drag the dot on the graph to make a custom curve. Click a keyframe row above to graph a different segment.
               </div>
             </div>
           )}
@@ -6154,6 +6752,7 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
   locked: boolean;
 }) {
   const [open, setOpen] = useState((clip.speedKeyframes ?? []).length > 0 || baseSpeed(clip) !== 1);
+  const [appliedVel, setAppliedVel] = useState<string | null>(null);
   const kfs = clip.speedKeyframes ?? [];
   const sel = selectedSpeedKf !== null && selectedSpeedKf >= 0 && selectedSpeedKf < kfs.length ? kfs[selectedSpeedKf] : null;
   const srcLen = Math.max(0, clip.trimOut - clip.trimIn);
@@ -6174,8 +6773,8 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
   return (
     <div className="insp-section">
       <button className="section-head" onClick={() => setOpen((o) => !o)}>
-        <span>{open ? "▾" : "▸"} Speed {baseSpeed(clip) !== 1 || kfs.length > 0 ? `(${(kfs.length > 0 ? kfs[0].speed : baseSpeed(clip))}x${kfs.length > 0 ? `, ${kfs.length} ramp keyframe${kfs.length === 1 ? "" : "s"}` : ""})` : ""}</span>
-        <span className="section-toggle">{open ? "—" : "+"}</span>
+        <span>Speed {baseSpeed(clip) !== 1 || kfs.length > 0 ? `(${(kfs.length > 0 ? kfs[0].speed : baseSpeed(clip))}x${kfs.length > 0 ? `, ${kfs.length} ramp keyframe${kfs.length === 1 ? "" : "s"}` : ""})` : ""}</span>
+        <span className={open ? "section-chev open" : "section-chev"} aria-hidden="true">›</span>
       </button>
       {open && (
         <div className="section-body">
@@ -6197,7 +6796,7 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
             }}
             suffix="x"
           />
-          <div className="preset-row">
+          <div className="preset-row speed-presets">
             {speedPresets.map((s) => (
               <button
                 key={s}
@@ -6211,9 +6810,50 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
               </button>
             ))}
           </div>
-          <div className="muted small" style={{ marginTop: 6 }}>
-            Source {srcLen.toFixed(2)}s → timeline {clipDuration(clip).toFixed(2)}s at {kfs.length > 0 ? kfs[0].speed : baseSpeed(clip)}x.
-            {kfs.length > 0 ? ` Ramp keyframes are on — the base speed (${baseSpeed(clip)}x) is ignored; the first keyframe (t=${kfs[0].t.toFixed(2)}s, ${kfs[0].speed}x) sets the starting speed. The slider and presets above edit that keyframe.` : " Set a speed above and the timeline block shrinks or grows."}
+          {/* Round 10 velocity shapes: one tap writes real speed
+              keyframes across the clip (replaces any ramp; undo
+              restores). Mini curve = speed over the clip. */}
+          <div className="vel-head">
+            <span>Velocity shapes</span>
+            <span className="muted small">one tap</span>
+          </div>
+          <div className="vel-grid" role="group" aria-label="Velocity shape presets">
+            {VELOCITY_PRESETS.map((preset) => {
+              const pts = preset.shape
+                .map((s) => `${(s.at * 56 + 2).toFixed(1)},${(26 - (Math.min(3.2, s.speed) / 3.2) * 22).toFixed(1)}`)
+                .join(" ");
+              return (
+                <button
+                  key={preset.id}
+                  className={appliedVel === preset.id ? "vel-card active" : "vel-card"}
+                  disabled={locked || srcLen <= 0}
+                  data-tip={`${preset.label} — writes ${preset.shape.length} speed keyframes, replaces this clip's ramp`}
+                  onClick={() => {
+                    onPatchClip({
+                      speedKeyframes: preset.shape.map((s) => ({
+                        t: Math.round(s.at * srcLen * 1000) / 1000,
+                        speed: s.speed,
+                        easing: s.easing,
+                      })),
+                    });
+                    setAppliedVel(preset.id);
+                    onSelectSpeedKf(0);
+                  }}
+                >
+                  <svg viewBox="0 0 60 30" width="60" height="30" aria-hidden="true">
+                    <line x1="2" y1={26 - (1 / 3.2) * 22} x2="58" y2={26 - (1 / 3.2) * 22} stroke="rgba(255,255,255,0.18)" strokeWidth="1" strokeDasharray="3 3" />
+                    <polyline points={pts} fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="vel-name">{preset.label}</span>
+                  <span className="vel-desc">{preset.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="muted small vel-note">
+            {kfs.length > 0
+              ? `${kfs.length} keyframes written. Undo restores your ramp.`
+              : "Set a speed above and the timeline block shrinks or grows."}
           </div>
           <button className="wide-btn" style={{ marginTop: 8 }} disabled={locked} onClick={onAddSpeedKf}>+ Add speed keyframe at playhead</button>
           {kfs.length === 0 && (
@@ -6222,11 +6862,11 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
           {kfs.map((k, i) => (
             <div
               key={i}
-              className={selectedSpeedKf === i ? "kf-row kf-row-sel" : "kf-row"}
+              className={selectedSpeedKf === i ? "kf-row speed-kf-row kf-row-sel" : "kf-row speed-kf-row"}
               onClick={() => onSelectSpeedKf(i)}
               data-tip="Speed keyframe — t is seconds into the source footage"
             >
-              <span className="kf-time">{k.t.toFixed(2)}s src</span>
+              <span className="kf-time">{k.t.toFixed(2)}s</span>
               <NumInput
                 value={round2(k.speed)}
                 min={0.25}
@@ -6234,7 +6874,7 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
                 step={0.05}
                 onCommit={(v) => onPatchSpeedKf(i, { speed: v })}
                 onClick={(e) => e.stopPropagation()}
-                style={{ width: 64 }}
+                style={{ width: 46 }}
               />
               <span className="muted small">x</span>
               <select
@@ -6259,7 +6899,7 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
           {sel && seg && (
             <div style={{ marginTop: 8 }}>
               <div className="muted small" style={{ marginBottom: 4 }}>
-                Graph — {seg.label} (time →, speed ↑). Easing changes how speed moves between the two keyframes.
+                Graph — {seg.label}
               </div>
               <EasingGraph
                 easing={seg.from ? seg.from.easing : seg.to.easing}
@@ -6288,6 +6928,14 @@ function SpeedSection({ clip, selectedSpeedKf, onSelectSpeedKf, onAddSpeedKf, on
   );
 }
 
+// Plain-language keyframe position: "center", "right 2%", "left 3% · down 1%".
+function kfPosLabel(x: number, y: number): string {
+  const parts: string[] = [];
+  if (Math.abs(x) >= 0.05) parts.push(`${x > 0 ? "right" : "left"} ${round1(Math.abs(x))}%`);
+  if (Math.abs(y) >= 0.05) parts.push(`${y > 0 ? "down" : "up"} ${round1(Math.abs(y))}%`);
+  return parts.length ? parts.join(" · ") : "center";
+}
+
 function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interactive, yLabel }: {
   easing: Easing;
   cx?: number;
@@ -6301,9 +6949,9 @@ function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interacti
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef(false);
   const W = 240;
-  const H = 140;
+  const H = 82;
   const L = 24;
-  const B = 118;
+  const B = 62;
   const plotW = W - L - 12;
   const plotH = B - 14;
   const toX = (u: number) => L + u * plotW;
@@ -6336,6 +6984,8 @@ function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interacti
       ref={svgRef}
       width={W}
       height={H}
+      viewBox={`0 0 ${W} ${H}`}
+      preserveAspectRatio="none"
       className="easing-graph"
       onPointerMove={(e) => {
         if (!dragRef.current || interactive === false) return;
@@ -6348,14 +6998,14 @@ function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interacti
       <line x1={L} y1={B} x2={W - 12} y2={B} stroke="#555" strokeWidth={1} />
       <line x1={L} y1={B} x2={L} y2={14} stroke="#555" strokeWidth={1} />
       <text x={L} y={H - 2} fill="#9a9a9a" fontSize={9}>time</text>
-      <text x={2} y={20} fill="#9a9a9a" fontSize={9}>{yLabel ?? "progress"}</text>
-      <polyline points={pts.join(" ")} fill="none" stroke="#ff6b2c" strokeWidth={2} />
+      <text x={L + 4} y={12} fill="#9a9a9a" fontSize={9}>{yLabel ?? "progress"}</text>
+      <polyline points={pts.join(" ")} fill="none" stroke="#c6f24e" strokeWidth={2} />
       <circle
         cx={toX(dotU)}
         cy={toY(dotV)}
         r={7}
         fill="#fff"
-        stroke="#ff6b2c"
+        stroke="#c6f24e"
         strokeWidth={2}
         style={{ cursor: interactive === false ? "default" : "grab" }}
         onPointerDown={interactive === false ? undefined : (e) => {
@@ -6366,7 +7016,7 @@ function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interacti
           onChange?.("custom", u, v);
         }}
       />
-      <text x={W - 12} y={12} fill="#9a9a9a" fontSize={9} textAnchor="end">{easing}</text>
+      <text x={W - 18} y={12} fill="#9a9a9a" fontSize={9} textAnchor="end">{easing}</text>
     </svg>
   );
 }
@@ -6375,29 +7025,73 @@ function EasingGraph({ easing, cx, cy, phaseStart, phaseEnd, onChange, interacti
 // with the filter's CSS grade applied, so each card shows what the grade
 // does. Falls back to the filter's own tinted gradient when no frame is
 // available yet.
+// One shared frame capture per source for filter swatches: 12 swatch
+// <video> elements competing for the same file starve each other and
+// stay on the placeholder; one decode -> data URL -> plain <img> halves.
+const frameCaptureCache = new Map<string, Promise<string>>();
+// R9c: bounded decode queue — at most 2 thumbnail captures decode at
+// once, in request order (media cards + V1 pills mount first, filter
+// swatches later), so a dozen <video> decodes never starve the test
+// server / webview and leave placeholders up at small widths.
+let captureActive = 0;
+const captureWaiters: (() => void)[] = [];
+async function captureSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (captureActive >= 3) await new Promise<void>((r) => captureWaiters.push(r));
+  captureActive++;
+  try { return await fn(); } finally {
+    captureActive--;
+    captureWaiters.shift()?.();
+  }
+}
+function captureFrame(url: string): Promise<string> {
+  let pending = frameCaptureCache.get(url);
+  if (!pending) {
+    pending = captureSlot(() => new Promise<string>((resolve) => {
+      const v = document.createElement("video");
+      v.muted = true; v.playsInline = true; v.preload = "metadata"; v.crossOrigin = "anonymous";
+      const done = (out: string) => { v.removeAttribute("src"); if (!out) frameCaptureCache.delete(url); resolve(out); };
+      const timer = window.setTimeout(() => done(""), 6000);
+      v.onloadedmetadata = () => { try { v.currentTime = Math.min(0.5, (v.duration || 1) * 0.1); } catch { /* ignore */ } };
+      v.onseeked = () => {
+        window.clearTimeout(timer);
+        try {
+          const c = document.createElement("canvas");
+          c.width = 320; c.height = Math.max(1, Math.round(320 * (v.videoHeight || 9) / (v.videoWidth || 16)));
+          c.getContext("2d")?.drawImage(v, 0, 0, c.width, c.height);
+          done(c.toDataURL("image/jpeg", 0.82));
+        } catch { done(""); }
+      };
+      v.onerror = () => { window.clearTimeout(timer); done(""); };
+      v.src = url;
+    }));
+    frameCaptureCache.set(url, pending);
+  }
+  return pending;
+}
+
 const FilterSwatch = memo(function FilterSwatch({ bin, mediaUrl, grade, swatch }: { bin: BinClip | undefined; mediaUrl: (p: string) => string; grade: string; swatch: string }) {
   const [url, setUrl] = useState("");
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     if (!bin) return;
     let alive = true;
-    thumbUrl(bin, mediaUrl).then((u) => { if (alive) setUrl(u); });
+    thumbUrl(bin, mediaUrl).then(async (u) => { const out = /\.mp4($|\?)/.test(u) ? await captureFrame(u) : u; if (alive && out) setUrl(out); });
     return () => { alive = false; };
   }, [bin, mediaUrl]);
-  // Split treatment: left half original, right half graded, so
-  // subtle grades are visibly different from the source frame
-  // (honest — the divider is labelled in the Effects panel).
-  if (url) {
-    return (
-      <span className="filter-swatch filter-swatch-split">
-        <img src={url} alt="" />
-        <img src={url} alt="" className="filter-swatch-graded" style={{ filter: grade }} />
-      </span>
-    );
-  }
+  // Split treatment: left original, right graded. A tinted placeholder
+  // sits behind the frame at all times, so a cold load never shows a
+  // black rectangle — the frame fades in only once presented.
   return (
     <span className="filter-swatch filter-swatch-split">
-      <span className="filter-swatch-half" style={{ background: swatch }} />
-      <span className="filter-swatch-half filter-swatch-graded" style={{ background: swatch, filter: grade }} />
+      <span className="filter-swatch-half thumb-ph-fill" style={{ background: swatch }} />
+      <span className="filter-swatch-half filter-swatch-graded thumb-ph-fill" style={{ background: swatch, filter: grade }} />
+      {url && (/\.mp4($|\?)/.test(url) ? (<>
+        <video src={url} muted playsInline preload="auto" aria-hidden="true" className={ready ? "thumb-media ready" : "thumb-media"} onLoadedMetadata={(e) => { const v = e.currentTarget; try { v.currentTime = Math.min(0.5, (v.duration || 1) * 0.1); void v.play().catch(() => {}); } catch { /* ignore */ } }} onSeeked={(e) => { e.currentTarget.pause(); setReady(true); }} onLoadedData={(e) => { if (e.currentTarget.currentTime > 0.05) { e.currentTarget.pause(); setReady(true); } }} />
+        <video src={url} muted playsInline preload="auto" aria-hidden="true" className={ready ? "filter-swatch-graded thumb-media ready" : "filter-swatch-graded thumb-media"} style={{ filter: grade }} onLoadedMetadata={(e) => { const v = e.currentTarget; try { v.currentTime = Math.min(0.5, (v.duration || 1) * 0.1); void v.play().catch(() => {}); } catch { /* ignore */ } }} />
+      </>) : (<>
+        <img src={url} alt="" className={ready ? "thumb-media ready" : "thumb-media"} onLoad={() => setReady(true)} />
+        <img src={url} alt="" className={ready ? "filter-swatch-graded thumb-media ready" : "filter-swatch-graded thumb-media"} style={{ filter: grade }} />
+      </>))}
     </span>
   );
 });
@@ -6423,22 +7117,35 @@ const AspectBackdrop = memo(function AspectBackdrop({ bin, mediaUrl, visible = t
 
 const ThumbBg = memo(function ThumbBg({ bin, mediaUrl }: { bin: BinClip; mediaUrl: (p: string) => string }) {
   const [url, setUrl] = useState("");
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     let alive = true;
-    thumbUrl(bin, mediaUrl).then((u) => { if (alive) setUrl(u); });
+    thumbUrl(bin, mediaUrl).then(async (u) => {
+      const out = /\.mp4($|\?)/.test(u) ? await captureFrame(u) : u;
+      if (alive && out) setUrl(out);
+    });
     return () => { alive = false; };
   }, [bin, mediaUrl]);
-  return url ? <div className="tl-film" style={{ backgroundImage: `url(${url})` }} /> : null;
+  return (
+    <>
+      <span className={ready ? "tl-film thumb-ph-fill tl-film-ph ph-done" : "tl-film thumb-ph-fill tl-film-ph"} aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10.2 9.3l4.8 2.7-4.8 2.7z" fill="currentColor" stroke="none"/></svg>
+      </span>
+      {url && <img src={url} alt="" aria-hidden="true" className={ready ? "tl-film tl-film-img thumb-media ready" : "tl-film tl-film-img thumb-media"} onLoad={() => setReady(true)} />}
+    </>
+  );
 });
 
 const BinItem = memo(function BinItem({ bin, mediaUrl, onAdd, fmtDur, colors }: { bin: BinClip; mediaUrl: (p: string) => string; onAdd: (bin: BinClip) => void; fmtDur: (s: number) => string; colors?: string[] }) {
   const [url, setUrl] = useState("");
+  const [ready, setReady] = useState(false);
   const isAudio = bin.width === 0 && bin.hasAudio;
   useEffect(() => {
     if (isAudio) return;
     let alive = true;
-    thumbUrl(bin, mediaUrl).then((u) => {
-      if (alive) setUrl(u);
+    thumbUrl(bin, mediaUrl).then(async (u) => {
+      const out = /\.mp4($|\?)/.test(u) ? await captureFrame(u) : u;
+      if (alive && out) setUrl(out);
     });
     return () => {
       alive = false;
@@ -6446,27 +7153,25 @@ const BinItem = memo(function BinItem({ bin, mediaUrl, onAdd, fmtDur, colors }: 
   }, [bin, mediaUrl, isAudio]);
   return (
     <div className="bin-item" onClick={() => onAdd(bin)} onDoubleClick={() => onAdd(bin)} data-tip={`${bin.label} — click to add to timeline${isAudio ? " as an audio clip on A1" : ""}`}>
-      {isAudio ? (
-        <div className="bin-thumb-ph bin-audio-ph">Audio file</div>
-      ) : url ? (
-        <img src={url} alt={bin.label} loading="lazy" />
-      ) : (
-        <div className="bin-thumb-ph" />
-      )}
-      <div className="bin-item-label">
-        {colors && colors.length > 0 && (
-          <span className="bin-dots">
-            {colors.map((c, i) => (
-              <span key={i} className="bin-dot" style={{ background: c }} data-tip={`On timeline: ${c}`} />
-            ))}
-          </span>
-        )}
-        {bin.label}
-      </div>
-      <div className="bin-item-meta muted small">
-        {isAudio
-          ? `${fmtDur(bin.duration)} · audio`
-          : `${fmtDur(bin.duration)} · ${bin.width}x${bin.height} · ${bin.fps}fps${bin.hasAudio ? "" : " · no audio"}`}
+      <div className="bin-thumb-wrap">
+        <div className="bin-thumb-ph" aria-hidden="true">
+          {isAudio ? (
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M9 18V6l10-2v11"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="15" r="3"/></svg>
+          ) : (
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="3.5"/><path d="M10.2 9.3l4.8 2.7-4.8 2.7z" fill="currentColor" stroke="none"/></svg>
+          )}
+                  </div>
+        {!isAudio && url && (/\.mp4($|\?)/.test(url) ? (
+          <video src={url} muted playsInline preload="auto" aria-label={bin.label} className={ready ? "thumb-media ready" : "thumb-media"} onLoadedMetadata={(e) => { const v = e.currentTarget; try { v.currentTime = Math.min(0.5, (v.duration || 1) * 0.1); void v.play().catch(() => {}); } catch { /* ignore */ } }} onSeeked={(e) => { e.currentTarget.pause(); setReady(true); }} onLoadedData={(e) => { if (e.currentTarget.currentTime > 0.05) { e.currentTarget.pause(); setReady(true); } }} />
+        ) : (
+          <img src={url} alt={bin.label} loading="lazy" className={ready ? "thumb-media ready" : "thumb-media"} onLoad={() => setReady(true)} />
+        ))}
+        <span className="bin-thumb-shade" aria-hidden="true" />
+        <span className="bin-item-label">
+          {colors && colors.length > 0 && <span className="bin-dot" style={{ background: "#c6f24e" }} data-tip="On timeline" />}
+          {bin.label}
+        </span>
+        <span className="bin-dur-badge">{fmtDur(bin.duration)}</span>
       </div>
     </div>
   );

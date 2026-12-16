@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KIRU Effects Lab — schema-driven shader effects</title>
+<style>
+:root{--lime:#c6f24e;--bg:#0a0b09;--panel:rgba(28,30,26,.72);--line:rgba(255,255,255,.09);--txt:#f4f6f0;--mut:#9aa294}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(1100px 600px at 30% -10%,#1d2416,var(--bg) 60%);color:var(--txt);font:14px/1.45 -apple-system,"SF Pro Text",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:center;gap:14px;padding:16px 22px 6px}
+.logo{font-weight:800;letter-spacing:.14em;font-size:17px}.logo i{color:var(--lime);font-style:normal}
+.sub{color:var(--mut);font-size:12.5px}
+.pill{margin-left:auto;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 14px;font-variant-numeric:tabular-nums}
+.pill b{color:var(--lime)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:16px;padding:14px 22px 22px;align-items:start}
+.stage{background:var(--panel);border:1px solid var(--line);border-radius:22px;padding:14px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+canvas{width:100%;aspect-ratio:16/9;display:block;border-radius:14px;background:#000}
+.transport{display:flex;gap:10px;align-items:center;margin-top:12px}
+button{background:rgba(255,255,255,.07);color:var(--txt);border:1px solid var(--line);border-radius:999px;padding:8px 16px;font:600 13px inherit;cursor:pointer;transition:.18s cubic-bezier(.3,1.4,.4,1)}
+button:hover{background:rgba(255,255,255,.13)}button:active{transform:scale(.96)}
+button.primary{background:var(--lime);color:#141a08;border-color:transparent}
+.transport .grow{flex:1}
+label.t{color:var(--mut);font-size:12px;white-space:nowrap}
+input[type=range]{-webkit-appearance:none;appearance:none;height:5px;border-radius:99px;background:rgba(255,255,255,.16);outline:none;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.5);border:none}
+input[type=range].lime::-webkit-slider-thumb{background:var(--lime)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:22px;padding:16px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+.panel h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);margin:2px 0 10px}
+.chips{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+.chip{padding:7px 12px;font-size:12.5px}
+.chip.on{background:rgba(198,242,78,.14);color:var(--lime);border-color:rgba(198,242,78,.45)}
+.chip.sel{background:var(--lime);color:#141a08;border-color:transparent}
+.param{margin:11px 0}.param .row{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:5px}
+.param .val{color:var(--lime);font-variant-numeric:tabular-nums;font-weight:650}
+.param input{width:100%}
+.hint{color:var(--mut);font-size:11.5px;margin-top:2px}
+pre{background:rgba(0,0,0,.42);border:1px solid var(--line);border-radius:14px;padding:11px 13px;font:11.5px/1.55 ui-monospace,"SF Mono",Menlo,monospace;color:#d8e6c3;overflow:auto;max-height:190px;white-space:pre-wrap;word-break:break-word}
+.foot{color:var(--mut);font-size:11.5px;padding:0 22px 18px}
+</style></head><body>
+<header><div class="logo">KIRU<i>.</i></div><div><div style="font-weight:700">Effects Lab</div>
+<div class="sub">Schema-driven shader effects — one JSON describes the effect, the UI <i>and</i> the MCP call</div></div>
+<div class="pill"><b id="fps">— fps</b> · <span id="ms">— ms</span> · 640×360 WebGL</div></header>
+<main>
+<section class="stage"><canvas id="gl" width="640" height="360"></canvas>
+<div class="transport"><button class="primary" id="playTrans">▶ Whip-zoom transition</button>
+<label class="t">A → B progress</label><input class="lime grow" id="progress" type="range" min="0" max="1" step="0.001" value="0">
+<button id="reset">Reset</button></div></section>
+<aside class="panel"><h2>Effect stack — tap to toggle, click name to edit</h2>
+<div class="chips" id="chips"></div><h2 id="paramTitle">Parameters</h2><div id="params"></div>
+<h2 style="margin-top:16px">What the AI sends (MCP)</h2><pre id="mcp"></pre></aside>
+</main>
+<div class="foot">Prototype — clean-room shaders written for KIRU, inspired by frei0r / gl-transitions / Olive node effects. Frames: KIRU bundled clips. Sliders below are generated from the same JSON schema an MCP client reads — no hand-built UI per effect.</div>
+<script>
+/* ============ THE SCHEMA — single source of truth ============
+   In KIRU this JSON ships in the effect catalogue. The GUI renders
+   sliders from it; the MCP server exposes it so an AI can discover
+   effects + legal parameter ranges without guessing. */
+const EFFECTS=[
+{id:"rgbSplit",name:"RGB Split",cat:"distort",on:true,params:[
+ {key:"amount",label:"Split amount",min:0,max:0.03,step:0.0005,def:0.008,unit:"uv"},
+ {key:"angle",label:"Angle",min:0,max:360,step:1,def:0,unit:"°"}]},
+{id:"glitch",name:"Glitch",cat:"distort",on:true,params:[
+ {key:"amount",label:"Slice shift",min:0,max:0.12,step:0.002,def:0.018,unit:"uv"},
+ {key:"density",label:"Slice density",min:2,max:40,step:1,def:14,unit:"rows"},
+ {key:"rate",label:"Flicker rate",min:0,max:24,step:0.5,def:8,unit:"Hz"}]},
+{id:"glow",name:"Glow",cat:"light",on:true,params:[
+ {key:"strength",label:"Strength",min:0,max:1.6,step:0.02,def:0.30,unit:"×"},
+ {key:"threshold",label:"Threshold",min:0,max:1,step:0.01,def:0.65,unit:""},
+ {key:"radius",label:"Radius",min:0.002,max:0.03,step:0.001,def:0.012,unit:"uv"}]},
+{id:"zoomBlur",name:"Zoom Blur",cat:"blur",on:false,params:[
+ {key:"amount",label:"Blur amount",min:0,max:0.25,step:0.005,def:0.035,unit:"uv"},
+ {key:"centerX",label:"Center X",min:0,max:1,step:0.01,def:0.5,unit:""},
+ {key:"centerY",label:"Center Y",min:0,max:1,step:0.01,def:0.5,unit:""}]},
+{id:"grain",name:"Film Grain",cat:"texture",on:true,params:[
+ {key:"amount",label:"Grain",min:0,max:0.35,step:0.005,def:0.09,unit:""},
+ {key:"vignette",label:"Vignette",min:0,max:1,step:0.01,def:0.35,unit:""}]},
+{id:"grade",name:"Anime Grade",cat:"color",on:true,params:[
+ {key:"saturation",label:"Saturation",min:0,max:2,step:0.01,def:1.18,unit:"×"},
+ {key:"contrast",label:"Contrast",min:0.5,max:1.6,step:0.01,def:1.06,unit:"×"},
+ {key:"warmth",label:"Warmth",min:-0.2,max:0.2,step:0.005,def:0.03,unit:""}]},
+{id:"whipZoom",name:"Whip-Zoom Transition",cat:"transition",on:true,params:[
+ {key:"zoom",label:"Zoom punch",min:0,max:1.2,step:0.02,def:0.38,unit:"×"},
+ {key:"blur",label:"Motion smear",min:0,max:0.2,step:0.005,def:0.025,unit:"uv"},
+ {key:"direction",label:"Direction",min:-1,max:1,step:1,def:1,unit:""}]},
+];
+const state={};EFFECTS.forEach(e=>{state[e.id]={on:e.on};e.params.forEach(p=>state[e.id][p.key]=p.def)});
+let selected="glitch",progress=0;
+
+/* ============ WebGL ============ */
+const cv=document.getElementById('gl'),gl=cv.getContext('webgl',{antialias:false});
+const VS=`attribute vec2 p;varying vec2 uv;void main(){uv=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}`;
+const FS=`precision highp float;varying vec2 uv;
+uniform sampler2D texA,texB;uniform float u_time,u_progress;
+uniform float u_rgbSplit_on,u_rgbSplit_amount,u_rgbSplit_angle;
+uniform float u_glitch_on,u_glitch_amount,u_glitch_density,u_glitch_rate;
+uniform float u_glow_on,u_glow_strength,u_glow_threshold,u_glow_radius;
+uniform float u_zoomBlur_on,u_zoomBlur_amount,u_zoomBlur_centerX,u_zoomBlur_centerY;
+uniform float u_grain_on,u_grain_amount,u_grain_vignette;
+uniform float u_grade_on,u_grade_saturation,u_grade_contrast,u_grade_warmth;
+uniform float u_whipZoom_on,u_whipZoom_zoom,u_whipZoom_blur,u_whipZoom_direction;
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+vec3 scene(vec2 q){ /* transition A->B with whip-zoom smear */
+  float pr=u_progress;
+  if(u_whipZoom_on<0.5||pr<=0.001) return texture2D(texA,q).rgb;
+  if(pr>=0.999) return texture2D(texB,q).rgb;
+  float bell=sin(pr*3.14159); /* 0 at ends, 1 mid-transition */
+  vec2 c=vec2(0.5);
+  vec2 qa=c+(q-c)*(1.0-0.28*u_whipZoom_zoom*bell*(1.0-pr));
+  vec2 qb=c+(q-c)*(1.0-0.28*u_whipZoom_zoom*bell*pr);
+  qa.x+=u_whipZoom_direction*bell*0.06*(1.0-pr);
+  qb.x-=u_whipZoom_direction*bell*0.06*pr;
+  vec3 col=vec3(0.);float w=0.;
+  for(int i=0;i<3;i++){float t=float(i)/2.0-0.5;
+    float sm=u_whipZoom_blur*bell;
+    vec3 a=texture2D(texA,qa+vec2(t*sm,0.)).rgb;
+    vec3 b=texture2D(texB,qb+vec2(t*sm,0.)).rgb;
+    col+=mix(a,b,smoothstep(0.35,0.65,pr));w+=1.;}
+  return col/w;
+}
+void main(){
+  vec2 q=uv;
+  if(u_glitch_on>0.5){
+    float row=floor(q.y*u_glitch_density);
+    float tick=floor(u_time*u_glitch_rate);
+    float r=hash(vec2(row,tick));
+    if(r>0.72) q.x+=(r-0.72)*u_glitch_amount*3.0*(step(0.5,hash(vec2(tick,row)))*2.0-1.0);
+  }
+  vec3 col;
+  if(u_zoomBlur_on>0.5){
+    vec2 c=vec2(u_zoomBlur_centerX,u_zoomBlur_centerY);col=vec3(0.);
+    for(int i=0;i<7;i++){float t=float(i)/6.0;
+      col+=scene(mix(q,c,t*u_zoomBlur_amount));}
+    col/=7.0;
+  } else if(u_rgbSplit_on>0.5){
+    float a=radians(u_rgbSplit_angle);
+    vec2 d=vec2(cos(a),sin(a))*u_rgbSplit_amount;
+    col=vec3(scene(q+d).r,scene(q).g,scene(q-d).b);
+  } else col=scene(q);
+  if(u_glow_on>0.5){
+    vec3 acc=vec3(0.);float r=u_glow_radius;
+    for(int i=0;i<4;i++){float a=float(i)*1.570796+0.785398;
+      vec2 gq=q+vec2(cos(a),sin(a))*r;
+      vec3 s=mix(texture2D(texA,gq).rgb,texture2D(texB,gq).rgb,u_progress);
+      acc+=max(s-u_glow_threshold,0.0);}
+    col+=acc/4.0*u_glow_strength*2.2;
+  }
+  if(u_grade_on>0.5){
+    float l=dot(col,vec3(0.299,0.587,0.114));
+    col=mix(vec3(l),col,u_grade_saturation);
+    col=(col-0.5)*u_grade_contrast+0.5;
+    col.r+=u_grade_warmth;col.b-=u_grade_warmth;
+  }
+  if(u_grain_on>0.5){
+    col+=(hash(q*vec2(1920.,1080.)+fract(u_time)*371.0)-0.5)*u_grain_amount;
+    float d=distance(q,vec2(0.5));
+    col*=1.0-u_grain_vignette*smoothstep(0.45,0.95,d);
+  }
+  gl_FragColor=vec4(clamp(col,0.,1.),1.);
+}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+ if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o}
+const prog=gl.createProgram();
+gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);gl.useProgram(prog);
+const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,'p');gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+function tex(unit,src){const t=gl.createTexture(),img=new Image();
+ img.onload=()=>{gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);};
+ img.src=src;return t}
+tex(0,'assets/frame-a.jpg');tex(1,'assets/frame-b.jpg');
+gl.uniform1i(gl.getUniformLocation(prog,'texA'),0);
+gl.uniform1i(gl.getUniformLocation(prog,'texB'),1);
+const _uc={};const U=n=>_uc[n]||(_uc[n]=gl.getUniformLocation(prog,n));
+
+/* ============ UI generated FROM the schema ============ */
+const chips=document.getElementById('chips'),paramsEl=document.getElementById('params');
+function renderChips(){chips.innerHTML='';EFFECTS.forEach(e=>{
+ const b=document.createElement('button');
+ b.className='chip'+(state[e.id].on?' on':'')+(selected===e.id?' sel':'');
+ b.textContent=(state[e.id].on?'● ':'○ ')+e.name;b.title=e.cat+' — click to edit, double-click to toggle';
+ b.onclick=()=>{selected=e.id;renderChips();renderParams()};
+ b.ondblclick=()=>{state[e.id].on=!state[e.id].on;renderChips();renderMcp()};
+ chips.appendChild(b)});}
+function renderParams(){const e=EFFECTS.find(x=>x.id===selected);
+ document.getElementById('paramTitle').textContent=e.name+' · '+e.cat;
+ paramsEl.innerHTML='';
+ const t=document.createElement('div');t.className='param';
+ t.innerHTML=`<div class="row"><span>Enabled</span><span class="val">${state[e.id].on?'on':'off'}</span></div>`;
+ const tb=document.createElement('button');tb.textContent=state[e.id].on?'Turn off':'Turn on';
+ tb.onclick=()=>{state[e.id].on=!state[e.id].on;renderChips();renderParams();renderMcp()};
+ t.appendChild(tb);paramsEl.appendChild(t);
+ e.params.forEach(p=>{const d=document.createElement('div');d.className='param';
+  d.innerHTML=`<div class="row"><span>${p.label}</span><span class="val">${fmt(state[e.id][p.key],p)}${p.unit}</span></div>`;
+  const r=document.createElement('input');r.type='range';r.min=p.min;r.max=p.max;r.step=p.step;
+  r.value=state[e.id][p.key];
+  r.oninput=()=>{state[e.id][p.key]=parseFloat(r.value);
+   d.querySelector('.val').textContent=fmt(state[e.id][p.key],p)+p.unit;renderMcp()};
+  d.appendChild(r);paramsEl.appendChild(d)});}
+const fmt=(v,p)=>p.step>=1?Math.round(v):(+v).toFixed(p.step<0.01?3:2);
+function renderMcp(){const stack=EFFECTS.filter(e=>state[e.id].on).map(e=>{
+  const o={effect:e.id};e.params.forEach(p=>o[p.key]=+state[e.id][p.key].toFixed(4));return o});
+ document.getElementById('mcp').textContent=
+ 'kiru_apply_effects({\n  clipId: "c1",\n  stack: '+JSON.stringify(stack,null,2).replace(/\n/g,'\n  ')+
+ ',\n  transition: { progress: '+progress.toFixed(2)+' }\n})';}
+document.getElementById('progress').oninput=e=>{progress=parseFloat(e.target.value);renderMcp()};
+let anim=null;
+document.getElementById('playTrans').onclick=()=>{const t0=performance.now();
+ cancelAnimationFrame(anim);const step=t=>{progress=Math.min(1,(t-t0)/900);
+  document.getElementById('progress').value=progress;renderMcp();
+  if(progress<1)anim=requestAnimationFrame(step)};anim=requestAnimationFrame(step)};
+document.getElementById('reset').onclick=()=>location.reload();
+if(new URLSearchParams(location.search).has('shot')){
+ progress=0.2;document.getElementById('progress').value=0.2;}
+renderChips();renderParams();renderMcp();
+
+/* ============ render loop + FPS proof ============ */
+let lastT=performance.now(),dts=[];
+function frame(t){const dt=t-lastT;lastT=t;
+ if(dt>0&&dt<250){dts.push(dt);if(dts.length>90)dts.shift()}
+ if(dts.length>=20&&(!frame._u||t-frame._u>500)){frame._u=t;
+  const sorted=[...dts].sort((a,b)=>a-b),med=sorted[sorted.length>>1];
+  document.getElementById('fps').textContent=Math.round(1000/med)+' fps';
+  document.getElementById('ms').textContent=med.toFixed(1)+' ms'}
+ gl.uniform1f(U('u_time'),t/1000);gl.uniform1f(U('u_progress'),progress);
+ EFFECTS.forEach(e=>{gl.uniform1f(U('u_'+e.id+'_on'),state[e.id].on?1:0);
+  e.params.forEach(p=>gl.uniform1f(U('u_'+e.id+'_'+p.key),state[e.id][p.key]))});
+ gl.drawArrays(gl.TRIANGLES,0,3);requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>

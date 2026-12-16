@@ -1,0 +1,205 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>KIRU Nodes — explorer prototype</title>
+<style>
+*{box-sizing:border-box;margin:0;font-family:-apple-system,"SF Pro Text",Inter,system-ui,sans-serif}
+body{background:#0a0b09;color:#f5f7f0;height:100vh;overflow:hidden}
+header{display:flex;align-items:center;gap:14px;padding:12px 18px}
+.logo{font-weight:800;letter-spacing:.14em}.logo i{color:#c6f24e;font-style:normal}
+.sub{color:#9aa38f;font-size:12.5px}.sp{flex:1}
+.pill{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);border-radius:999px;padding:7px 14px;font-size:12.5px;color:#e8ecdf;cursor:pointer}
+.pill:hover{background:rgba(255,255,255,.13)}.pill.lime{background:#c6f24e;color:#131a05;font-weight:700;border:0}
+main{display:grid;grid-template-columns:1fr 430px;gap:14px;padding:0 14px 14px;height:calc(100vh - 58px)}
+.panel{background:rgba(24,27,20,.72);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);border-radius:20px;box-shadow:0 18px 50px rgba(0,0,0,.45);position:relative;overflow:hidden}
+#graph{background-image:radial-gradient(rgba(255,255,255,.09) 1px,transparent 1px);background-size:22px 22px}
+svg.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+svg.wires path{fill:none;stroke:#c6f24e;stroke-width:2.4;opacity:.85;pointer-events:stroke;cursor:pointer}
+svg.wires path:hover{stroke:#fff}
+.node{position:absolute;width:182px;background:rgba(34,38,29,.92);border:1px solid rgba(255,255,255,.12);border-radius:16px;box-shadow:0 10px 28px rgba(0,0,0,.5);user-select:none;cursor:grab}
+.node.sel{border-color:#c6f24e;box-shadow:0 0 0 1.5px #c6f24e,0 12px 30px rgba(0,0,0,.55)}
+.node.off{opacity:.45}
+.node h3{font-size:13px;padding:10px 12px 2px;display:flex;justify-content:space-between;align-items:center}
+.node .kind{font-size:10.5px;color:#9aa38f;padding:0 12px 8px;letter-spacing:.06em;text-transform:uppercase}
+.node .thumb{margin:0 10px 10px;height:66px;border-radius:10px;background:#111;overflow:hidden}
+.node .thumb canvas{width:100%;height:100%;display:block}
+.bypass{width:26px;height:15px;border-radius:99px;background:#c6f24e;border:0;cursor:pointer;position:relative;flex:none}
+.bypass::after{content:"";position:absolute;top:2px;right:2px;width:11px;height:11px;border-radius:50%;background:#131a05}
+.node.off .bypass{background:#4a5042}.node.off .bypass::after{right:auto;left:2px;background:#cfd6c2}
+.port{position:absolute;top:50%;width:14px;height:14px;border-radius:50%;background:#1c2017;border:2.5px solid #c6f24e;cursor:crosshair;z-index:3}
+.port.in{left:-8px}.port.out{right:-8px}.port:hover{background:#c6f24e}
+.hint{position:absolute;left:14px;bottom:12px;font-size:12px;color:#9aa38f;background:rgba(10,11,9,.55);padding:6px 11px;border-radius:99px}
+.right{display:flex;flex-direction:column;gap:14px;min-height:0}
+.preview{padding:14px}.preview h2,.inspector h2{font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:#c9d2ba;margin-bottom:10px;display:flex;justify-content:space-between}
+.preview h2 span{color:#c6f24e;text-transform:none;letter-spacing:0}
+#out{width:100%;border-radius:14px;display:block;background:#000}
+.inspector{padding:14px;flex:1;overflow:auto}
+.row{display:flex;align-items:center;gap:10px;padding:9px 2px;border-bottom:1px solid rgba(255,255,255,.07);font-size:13px}
+.row label{width:118px;color:#c9d2ba}.row output{width:44px;text-align:right;font-variant-numeric:tabular-nums}
+input[type=range]{flex:1;accent-color:#c6f24e}
+input[type=text]{flex:1;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1);border-radius:9px;color:#fff;padding:7px 10px;font-size:13px}
+#json{display:none;background:#0d0f0b;border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:11px;font:11px/1.5 ui-monospace,Menlo,monospace;color:#b9e784;white-space:pre-wrap;max-height:230px;overflow:auto;margin-top:10px}
+#stack{position:absolute;left:14px;right:14px;bottom:48px;display:flex;gap:8px;align-items:center;
+ background:rgba(24,27,20,.8);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:10px 14px;font-size:12.5px}
+#stack .lab{color:#9aa38f;letter-spacing:.05em;text-transform:uppercase;font-size:10.5px}
+#stack .chip{background:rgba(255,255,255,.07);border-radius:99px;padding:5px 12px;cursor:pointer}
+#stack .chip.sel{background:#c6f24e;color:#131a05;font-weight:700}
+#stack .arr{color:#c6f24e}
+.stats{font-size:12px;color:#9aa38f;margin-top:10px}.stats b{color:#c6f24e}
+</style></head><body>
+<header><div class="logo">KIRU<i>●</i> NODES</div><div class="sub">Explorer prototype — effect graph, Apple × lime</div><div class="sp"></div>
+<button class="pill" id="addGrade">+ Grade</button><button class="pill" id="addGlow">+ Glow</button><button class="pill" id="addText">+ Text</button>
+<button class="pill" id="jsonBtn">Graph JSON (AI)</button><button class="pill lime">Export</button></header>
+<main>
+<section class="panel" id="graph"><svg class="wires" id="wires"></svg>
+<div id="stack"></div><div class="hint">Drag nodes · drag from a port to connect · click a wire to delete · toggle = bypass</div></section>
+<div class="right">
+<section class="panel preview"><h2>Preview <span id="evalInfo">—</span></h2><canvas id="out" width="640" height="360"></canvas>
+<div class="stats" id="stats"></div><pre id="json"></pre></section>
+<section class="panel inspector"><h2 id="inspTitle">Inspector</h2><div id="insp"></div>
+<div style="margin-top:16px;font-size:12.5px;line-height:1.65;color:#9aa38f">
+<b style="color:#e8ecdf">Why nodes for KIRU?</b><br>
+Starters see the effect <b style="color:#c6f24e">stack</b> (bottom strip). Power users open the
+<b style="color:#c6f24e">graph</b> — same data, two views. The AI reads/writes the graph as
+compact JSON via MCP, so an edit plan can add a Glow node, bypass Grade, or rewire
+Text before Output — dry-run diff first, always.</div></section>
+</div></main>
+<script>
+const W=640,H=360;
+let uid=10;
+const nodes=[
+ {id:'clip',type:'Clip',kind:'Source · Neon Sakura',x:28,y:290,params:{},on:true},
+ {id:'grade',type:'Grade',kind:'Colour',x:248,y:175,params:{saturation:135,contrast:112,hue:-8},on:true},
+ {id:'glow',type:'Glow',kind:'Blur + screen',x:468,y:290,params:{amount:55,radius:18},on:true},
+ {id:'text',type:'Text',kind:'Title',x:688,y:175,params:{text:'NEON SAKURA',size:44},on:true},
+ {id:'out',type:'Output',kind:'Export 16:9',x:908,y:290,params:{},on:true},
+];
+let wires=[['clip','grade'],['grade','glow'],['glow','text'],['text','out']];
+let sel='grade'; const cache=new Map(); let cacheHits=0,cacheMiss=0;
+const graph=document.getElementById('graph'),wiresSvg=document.getElementById('wires');
+const vid=document.createElement('video');vid.muted=true;vid.playsInline=true;
+vid.src='../../kiru-app/public/media/clips/clip1.mp4';
+vid.addEventListener('loadeddata',()=>{vid.currentTime=1.2});
+vid.addEventListener('seeked',()=>{cache.clear();render()});
+function scene(c){const x=c.getContext('2d');
+ if(vid.readyState>=2){x.drawImage(vid,0,0,W,H);return}const g=x.createLinearGradient(0,0,0,H);
+ g.addColorStop(0,'#7ec8f7');g.addColorStop(.55,'#cfeeff');g.addColorStop(.56,'#8fd45a');g.addColorStop(1,'#4d9b35');
+ x.fillStyle=g;x.fillRect(0,0,W,H);
+ x.fillStyle='#fff';[[90,60,46],[150,52,34],[470,44,40],[530,58,30]].forEach(([a,b,r])=>{x.beginPath();x.ellipse(a,b,r,r*.42,0,0,7);x.fill()});
+ x.fillStyle='#f7a8c4';x.beginPath();x.ellipse(70,190,64,86,0,0,7);x.fill();
+ x.fillStyle='#5b4632';x.fillRect(62,250,14,80);
+ x.fillStyle='#6b4a2f';x.fillRect(360,150,230,110);x.fillStyle='#3d2c1e';
+ x.beginPath();x.moveTo(345,152);x.lineTo(475,96);x.lineTo(605,152);x.closePath();x.fill();
+ x.fillStyle='#ffe9a8';for(let i=0;i<4;i++)x.fillRect(382+i*52,182,34,46);
+ x.strokeStyle='#7a6a55';x.lineWidth=7;x.beginPath();x.moveTo(210,H);x.lineTo(330,262);x.moveTo(470,H);x.lineTo(380,262);x.stroke();
+ x.strokeStyle='#9a8a74';x.lineWidth=4;for(let i=0;i<7;i++){const y=352-i*14;x.beginPath();x.moveTo(225+i*13,y);x.lineTo(455-i*11,y);x.stroke()}
+ x.fillStyle='#2f6fb4';x.fillRect(120,222,190,42);x.fillStyle='#bfe3ff';for(let i=0;i<6;i++)x.fillRect(132+i*30,232,20,16);
+ x.fillStyle='#1d3a5f';x.fillRect(120,258,190,8);
+ const s=x.createRadialGradient(560,60,4,560,60,90);s.addColorStop(0,'rgba(255,246,190,.95)');s.addColorStop(1,'rgba(255,246,190,0)');
+ x.fillStyle=s;x.fillRect(440,0,200,180);}
+function mkCanvas(){const c=document.createElement('canvas');c.width=W;c.height=H;return c}
+function inputOf(id){const w=wires.find(w=>w[1]===id);return w?w[0]:null}
+function evalNode(id,seen=new Set()){
+ const n=nodes.find(n=>n.id===id); if(!n||seen.has(id))return null; seen.add(id);
+ const key=id+JSON.stringify(n.params)+n.on+(inputOf(id)||'');
+ if(cache.has(key)){cacheHits++;return cache.get(key)} cacheMiss++;
+ const c=mkCanvas(),x=c.getContext('2d');
+ if(n.type==='Clip'){scene(c)}
+ else{const inp=inputOf(id);const src=inp?evalNode(inp,seen):null;
+  if(src)x.drawImage(src,0,0); else scene(c);
+  if(n.on){
+   if(n.type==='Grade'){const t=mkCanvas();t.getContext('2d').drawImage(c,0,0);
+     x.filter=`saturate(${n.params.saturation}%) contrast(${n.params.contrast}%) hue-rotate(${n.params.hue}deg)`;
+     x.clearRect(0,0,W,H);x.drawImage(t,0,0);x.filter='none'}
+   if(n.type==='Glow'){const t=mkCanvas(),tx=t.getContext('2d');
+     tx.filter=`blur(${n.params.radius}px) saturate(160%)`;tx.drawImage(c,0,0);
+     x.globalCompositeOperation='screen';x.globalAlpha=n.params.amount/100;x.drawImage(t,0,0);
+     x.globalAlpha=1;x.globalCompositeOperation='source-over'}
+   if(n.type==='Text'){x.font=`800 ${n.params.size}px -apple-system,Inter,sans-serif`;
+     x.textAlign='center';const tw=x.measureText(n.params.text).width;
+     x.fillStyle='rgba(12,16,6,.55)';const bw=tw+44,bh=n.params.size+26;
+     x.beginPath();x.roundRect((W-bw)/2,H-bh-22,bw,bh,16);x.fill();
+     x.fillStyle='#fff';x.fillText(n.params.text,W/2,H-40)}
+  }}
+ cache.set(key,c);return c}
+function order(){const out=[],seen=new Set();(function v(id){if(seen.has(id))return;seen.add(id);
+ const i=inputOf(id);if(i)v(i);out.push(id)})('out');return out}
+function render(){
+ const t0=performance.now();cacheHits=0;cacheMiss=0;
+ const res=evalNode('out');const o=document.getElementById('out');
+ if(res)o.getContext('2d').drawImage(res,0,0);
+ const ms=(performance.now()-t0).toFixed(1);const hits0=cacheHits,miss0=cacheMiss;
+ document.getElementById('evalInfo').textContent=`${order().join(' → ')} · ${ms} ms`;
+ document.getElementById('stats').innerHTML=
+  `Graph: <b>${nodes.length} nodes · ${wires.length} wires</b> · last eval cached <b>${hits0}</b> / computed <b>${miss0}</b> — tweak a slider, only downstream nodes recompute.`;
+ document.querySelectorAll('.node').forEach(el=>{const n=nodes.find(n=>n.id===el.dataset.id);
+   const tc=el.querySelector('canvas');if(tc){const r=evalNode(n.id);if(r)tc.getContext('2d').drawImage(r,0,0,320,104)}});
+ document.getElementById('json').textContent=JSON.stringify(
+  {nodes:nodes.map(({id,type,params,on})=>({id,type,params,on})),wires},null,1);
+ document.getElementById('stack').innerHTML='<span class="lab">Effect stack view</span>'+
+ order().map((id,i)=>{const n=nodes.find(n=>n.id===id);
+  return (i?'<span class="arr">→</span>':'')+`<span class="chip${id===sel?' sel':''}" data-id="${id}">${n.on?'●':'○'} ${n.type}</span>`}).join('')+
+ '<span style="color:#9aa38f">same graph, starter-friendly list — click to select</span>';
+ document.querySelectorAll('#stack .chip').forEach(ch=>ch.onclick=()=>{sel=ch.dataset.id;build();render()});
+ drawWires();renderInspector()}
+function portPos(n,side){return{x:n.x+(side==='out'?182:0),y:n.y+52}}
+function drawWires(temp){
+ wiresSvg.setAttribute('viewBox',`0 0 ${graph.clientWidth} ${graph.clientHeight}`);
+ let h=wires.map(([a,b],i)=>{const A=portPos(nodes.find(n=>n.id===a),'out'),B=portPos(nodes.find(n=>n.id===b),'in');
+  return `<path data-i="${i}" d="M${A.x},${A.y} C${A.x+70},${A.y} ${B.x-70},${B.y} ${B.x},${B.y}"/>`}).join('');
+ if(temp)h+=`<path d="M${temp.x1},${temp.y1} C${temp.x1+70},${temp.y1} ${temp.x2-70},${temp.y2} ${temp.x2},${temp.y2}" style="stroke:#fff;stroke-dasharray:5 5"/>`;
+ wiresSvg.innerHTML=h;
+ wiresSvg.querySelectorAll('path[data-i]').forEach(p=>p.onclick=()=>{wires.splice(+p.dataset.i,1);cache.clear();build();render()})}
+function build(){
+ graph.querySelectorAll('.node').forEach(e=>e.remove());
+ nodes.forEach(n=>{const el=document.createElement('div');
+  el.className='node'+(n.id===sel?' sel':'')+(n.on?'':' off');el.dataset.id=n.id;
+  el.style.left=n.x+'px';el.style.top=n.y+'px';
+  el.innerHTML=`<h3>${n.type}<button class="bypass" title="Bypass"></button></h3><div class="kind">${n.kind}</div>
+   <div class="thumb"><canvas width="320" height="104"></canvas></div>
+   ${n.type!=='Clip'?'<div class="port in"></div>':''}${n.type!=='Output'?'<div class="port out"></div>':''}`;
+  el.querySelector('.bypass').onclick=e=>{e.stopPropagation();n.on=!n.on;cache.clear();build();render()};
+  el.onpointerdown=e=>{if(e.target.classList.contains('port')||e.target.classList.contains('bypass'))return;
+   sel=n.id;const dx=e.clientX-n.x,dy=e.clientY-n.y;build();render();
+   const mv=ev=>{n.x=Math.max(4,Math.min(graph.clientWidth-190,ev.clientX-dx));
+     n.y=Math.max(4,Math.min(graph.clientHeight-130,ev.clientY-dy));
+     el.style.left=n.x+'px';el.style.top=n.y+'px';drawWires()};
+   const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up)};
+   addEventListener('pointermove',mv);addEventListener('pointerup',up)};
+  const po=el.querySelector('.port.out');
+  if(po)po.onpointerdown=e=>{e.stopPropagation();const r=graph.getBoundingClientRect(),A=portPos(n,'out');
+   const mv=ev=>drawWires({x1:A.x,y1:A.y,x2:ev.clientX-r.left,y2:ev.clientY-r.top});
+   const up=ev=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);
+    const t=document.elementFromPoint(ev.clientX,ev.clientY);
+    const host=t&&t.closest('.node');
+    if(host&&t.classList.contains('port')&&t.classList.contains('in')&&host.dataset.id!==n.id){
+      wires=wires.filter(w=>w[1]!==host.dataset.id);wires.push([n.id,host.dataset.id]);cache.clear()}
+    build();render()};
+   addEventListener('pointermove',mv);addEventListener('pointerup',up)};
+  graph.appendChild(el)});drawWires()}
+const PARAMS={Grade:[['saturation','Saturation',0,220,'%'],['contrast','Contrast',50,170,'%'],['hue','Hue shift',-90,90,'°']],
+ Glow:[['amount','Glow amount',0,100,'%'],['radius','Blur radius',2,48,'px']],
+ Text:[['size','Text size',20,72,'px']]};
+function renderInspector(){
+ const n=nodes.find(n=>n.id===sel);const box=document.getElementById('insp');
+ document.getElementById('inspTitle').textContent='Inspector — '+(n?n.type:'');
+ if(!n){box.innerHTML='<div class="row">Select a node</div>';return}
+ let h='';
+ if(n.type==='Text')h+=`<div class="row"><label>Text</label><input type="text" id="txt" value="${n.params.text}"></div>`;
+ (PARAMS[n.type]||[]).forEach(([k,label,min,max,unit])=>{
+  h+=`<div class="row"><label>${label}</label><input type="range" data-k="${k}" min="${min}" max="${max}" value="${n.params[k]}"><output>${n.params[k]}${unit}</output></div>`});
+ if(!h)h='<div class="row">No parameters — this node is a '+(n.type==='Clip'?'source':'sink')+'.</div>';
+ h+=`<div class="row"><label>State</label><span>${n.on?'Active':'Bypassed'} · input: ${inputOf(n.id)||'—'}</span></div>`;
+ box.innerHTML=h;
+ box.querySelectorAll('input[type=range]').forEach(r=>r.oninput=()=>{
+   n.params[r.dataset.k]=+r.value;r.nextElementSibling.textContent=r.value+(PARAMS[n.type].find(p=>p[0]===r.dataset.k)[4]);
+   cache.clear();render()});
+ const txt=box.querySelector('#txt');if(txt)txt.oninput=()=>{n.params.text=txt.value;cache.clear();render()}}
+function addNode(type,params,kind){const id=type.toLowerCase()+(uid++);
+ nodes.push({id,type,kind,x:330+Math.random()*120,y:90+Math.random()*260,params,on:true});
+ sel=id;build();render()}
+document.getElementById('addGrade').onclick=()=>addNode('Grade',{saturation:120,contrast:105,hue:0},'Colour');
+document.getElementById('addGlow').onclick=()=>addNode('Glow',{amount:40,radius:14},'Blur + screen');
+document.getElementById('addText').onclick=()=>addNode('Text',{text:'KIRU',size:40},'Title');
+document.getElementById('jsonBtn').onclick=()=>{const j=document.getElementById('json');
+ j.style.display=j.style.display==='block'?'none':'block'};
+addEventListener('resize',drawWires);
+build();render();
+</script></body></html>

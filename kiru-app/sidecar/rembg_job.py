@@ -72,12 +72,24 @@ def main():
         print("refusing bria-rmbg: commercial licence, not for KIRU", file=sys.stderr)
         return 2
 
+    if args.sample_fps <= 0 or args.width <= 0:
+        raise RuntimeError("sample-fps and width must be positive")
     os.makedirs(args.out_dir, exist_ok=True)
     frames_dir = os.path.join(args.out_dir, "frames")
     masks_dir = os.path.join(args.out_dir, "masks")
     cut_dir = os.path.join(args.out_dir, "cutout")
     for d in (frames_dir, masks_dir, cut_dir):
         os.makedirs(d, exist_ok=True)
+        # Round 9: the out-dir is deterministic per clip+trim, so
+        # a re-run reuses it. Stale f*.png from a previous (longer)
+        # run survived extraction and were segmented/encoded as
+        # extra mask frames past the clip end. Clear them first.
+        for name in os.listdir(d):
+            if name.endswith(".png"):
+                try:
+                    os.remove(os.path.join(d, name))
+                except OSError:
+                    pass
 
     dur = args.trim_out - args.trim_in
     if dur <= 0:
@@ -87,7 +99,9 @@ def main():
         "ffmpeg", "-v", "error", "-y",
         "-ss", str(args.trim_in), "-i", args.input,
         "-t", str(dur),
-        "-vf", f"fps={args.sample_fps},scale={args.width}:-1",
+        # -2 (even height): odd heights break the yuv/gray encode
+        # steps below for some source aspect ratios.
+        "-vf", f"fps={args.sample_fps},scale={args.width}:-2",
         os.path.join(frames_dir, "f%04d.png"),
     ], "frame extraction")
 

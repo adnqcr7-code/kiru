@@ -11,9 +11,14 @@ import {
   normalizeTranscript, suggestBeatCuts, suggestHighlights, tightenPausesPlan,
   transcriptResult, understandingBundle, visionContactSheet,
 } from "./analysis.js";
+import {
+  applyEffectsPlan, beatPlan, captionBeatHighlightPlan, easingApplyPlan,
+  easingCatalogue, effectSchema, listEffects, recipeApplyPlan, recipeExport,
+  shotMatchPlan, validateRecipe,
+} from "./techniques.js";
 
 export const SERVER_NAME = "kiru-ai-remote";
-export const SERVER_VERSION = "1.1.0";
+export const SERVER_VERSION = "1.3.0";
 
 export const GUIDE = `# How an AI should edit with remote KIRU
 
@@ -39,20 +44,26 @@ projects or media, and cannot see files on your computer.
    includeProject:true, or includeTimeline:true only when you need the extra
    bytes. Beat accents preserve timing; beat-cut suggestions are separate
    and speech-checked.
-8. For transcription, media analysis, frame extraction, preview rendering,
+8. AI-power plans from supplied measurements: kiru_beat_plan (velocity
+   shapes between beats, honest extend), kiru_shot_match (colour patch +
+   ΔE), kiru_caption_beat_highlight (word timings snapped to beats),
+   kiru_list_effects/kiru_effect_schema/kiru_apply_effects (schema-validated
+   effects), kiru_motion_easing (named cubic-bézier presets, model limits
+   labelled), kiru_recipe (shareable look+motion JSON). All dry-run first.
+9. For transcription, media analysis, frame extraction, preview rendering,
    background removal, or video export, use local KIRU MCP on the machine
    that has the media. Remote KIRU will not fake those capabilities.
 `;
 
 const looseObject = z.looseObject({});
 const stateArgs = {
-  stateToken: z.string().max(LIMITS.stateTokenChars).optional().describe("State token returned by create/open/edit tools. Preferred."),
-  project: looseObject.optional().describe("KIRU project JSON supplied directly. Use only when you do not have a stateToken."),
-  expectedRevision: z.number().int().positive().optional().describe("Optional stale-state guard: fail if stateToken revision differs."),
-  expectedProjectHash: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Optional stale-state guard: fail if project hash differs."),
+  stateToken: z.string().max(LIMITS.stateTokenChars).optional().describe("State token from create/open/edit (preferred)."),
+  project: looseObject.optional().describe("Project JSON, only without a stateToken."),
+  expectedRevision: z.number().int().positive().optional().describe("Stale-state guard: expected revision."),
+  expectedProjectHash: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Stale-state guard: expected project hash."),
 };
 const responseArgs = {
-  responseMode: z.enum(["compact", "full"]).optional().describe("Compact is default and token-efficient; full includes project/timeline/verbose diffs."),
+  responseMode: z.enum(["compact", "full"]).optional().describe("Compact default; full = verbose."),
   includeProject: z.boolean().optional(),
   includeTimeline: z.boolean().optional(),
 };
@@ -72,11 +83,14 @@ const audioArg = looseObject.optional()
 const planArg = looseObject.describe("Edit plan object. Call kiru_edit_plan_schema first.");
 
 function result(value: JsonObject) {
-  const text = value.responseMode === "full" ? JSON.stringify(value, null, 2) : JSON.stringify(value);
-  return {
-    content: [{ type: "text" as const, text }],
-    structuredContent: value,
-  };
+  // Token diet: payload once in structuredContent; text is a one-line
+  // summary (full JSON text only when responseMode:"full" opts in).
+  if (value.responseMode === "full") {
+    return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }], structuredContent: value };
+  }
+  const hint = [value.title, value.note, value.server].find((v) => typeof v === "string" && v) as string | undefined;
+  const summary = `KIRU: ${(hint ?? "result").slice(0, 140)} (full payload in structuredContent)`;
+  return { content: [{ type: "text" as const, text: summary }], structuredContent: value };
 }
 function annotations(readOnly: boolean, destructive = false, idempotent = false) {
   return { readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: idempotent, openWorldHint: false };
@@ -93,7 +107,10 @@ export const TOOL_NAMES = [
   "kiru_get_storyboard", "kiru_get_understanding_bundle", "kiru_vision_contact_sheet",
   "kiru_edit_plan_schema", "kiru_validate_edit_plan", "kiru_apply_edit_plan",
   "kiru_suggest_highlights", "kiru_suggest_beat_cuts", "kiru_tighten_pauses",
-  "kiru_add_captions", "kiru_make_short", "kiru_create_checkpoint", "kiru_list_checkpoints",
+  "kiru_add_captions", "kiru_make_short", "kiru_beat_plan", "kiru_shot_match",
+  "kiru_caption_beat_highlight", "kiru_list_effects", "kiru_effect_schema",
+  "kiru_apply_effects", "kiru_motion_easing", "kiru_recipe",
+  "kiru_create_checkpoint", "kiru_list_checkpoints",
   "kiru_rollback", "kiru_undo", "kiru_redo", "kiru_export_project_json",
 ] as const;
 
@@ -114,6 +131,7 @@ function registerTools(server: any) {
       "empty/supplied project JSON", "timeline and validation", "supplied transcript/storyboard/audio understanding",
       "edit-plan dry-run/apply with diff", "state-token undo/redo/checkpoints",
       "highlight/beat/pause/caption/short helpers from supplied signals",
+      "beat velocity + honest extend, shot-match colour, caption beat-highlight, schema effects, easing presets, edit recipes (plans only)",
       "labelled SVG contact sheets from supplied thumbnails/metadata",
       "project JSON export",
     ],
@@ -410,7 +428,7 @@ function registerTools(server: any) {
   ) => {
     server.registerTool(name, {
       title, description,
-      inputSchema: z.strictObject({ ...stateArgs, ...extraSchema, ...responseArgs, includeStateToken: z.boolean().optional(), apply: z.boolean().optional().describe("Apply generated plan and return new stateToken. Default false.") }),
+      inputSchema: z.strictObject({ ...stateArgs, ...extraSchema, ...responseArgs, includeStateToken: z.boolean().optional(), apply: z.boolean().optional().describe("Apply plan, return new stateToken.") }),
       annotations: annotations(false, true),
     }, async (args: JsonObject) => {
       const state = resolveState(args);
@@ -432,11 +450,13 @@ function registerTools(server: any) {
     (args, project) => suggestBeatCuts(args, project));
 
   helper("kiru_tighten_pauses", "Tighten pauses",
-    "Remove pauses from supplied/project timed transcript cues when safe. Dry-run unless apply=true.",
+    "Shorten dead air (targetGapSec keeps a breath) and optionally cut fillers with word timings; audioSignals silence confirms gaps. Dry-run unless apply=true.",
     {
-      transcript: transcriptArg,
+      transcript: transcriptArg, audioSignals: audioArg,
       minPauseSec: z.number().min(0.2).max(10).optional(),
       paddingSec: z.number().min(0).max(2).optional(),
+      targetGapSec: z.number().min(0).max(2).optional(),
+      removeFillers: z.boolean().optional(),
     },
     (args, project) => tightenPausesPlan(args, project));
 
@@ -454,6 +474,126 @@ function registerTools(server: any) {
       clearAudio: z.boolean().optional(),
     },
     (args, project) => makeShortPlan(args, project));
+
+  // --- Round 10 AI-power techniques (plans/evidence only, stateless) ---
+  helper("kiru_beat_plan", "Beat velocity / honest extend plan",
+    "velocity: named speed shapes between supplied beats, duration preserved. extend: borrow real frames or speed-ease tail to extendBySec/targetEndSec/next beat, labelled, never generated. Dry-run unless apply=true.",
+    {
+      mode: z.enum(["velocity", "extend"]),
+      clipId: z.string().max(80),
+      shape: z.enum(["whip-in", "impact-freeze", "slow-mo-glide", "s-curve-exit"]).optional(),
+      shapes: z.array(z.enum(["whip-in", "impact-freeze", "slow-mo-glide", "s-curve-exit"])).max(16).optional(),
+      intensity: z.number().min(0.25).max(1.5).optional(),
+      audioSignals: audioArg, transcript: transcriptArg,
+      extendBySec: z.number().min(0.05).max(10).optional(),
+      targetEndSec: z.number().min(0).optional(),
+      method: z.enum(["auto", "borrow", "speed-ease", "freeze-zoom"]).optional(),
+    },
+    (args, project) => beatPlan(args, project));
+
+  helper("kiru_shot_match", "Shot-match colour plan",
+    "Col* patch matching clip to reference from supplied measured stats {brightness,contrast,saturation 0..1, meanRgb|dominantColor}; ΔE reported. Dry-run unless apply=true.",
+    {
+      clipId: z.string().max(80),
+      reference: looseObject,
+      target: looseObject,
+      strength: z.number().min(0).max(1).optional(),
+    },
+    (args, project) => shotMatchPlan(args, project));
+
+  helper("kiru_caption_beat_highlight", "Caption beat-highlight plan",
+    "Word-at-a-time pop captions snapped to supplied beats (toleranceMs default 80). Needs word timings; never estimates. Dry-run unless apply=true.",
+    {
+      transcript: transcriptArg, audioSignals: audioArg,
+      clipId: z.string().max(80).optional(),
+      toleranceMs: z.number().min(0).max(500).optional(),
+    },
+    (args, project) => captionBeatHighlightPlan(args, project));
+
+  server.registerTool("kiru_list_effects", {
+    title: "List effects",
+    description: "Effect catalogue ids/categories/applyable; filter category/tag.",
+    inputSchema: z.strictObject({
+      category: z.string().max(40).optional(),
+      tag: z.string().max(40).optional(),
+      applyableOnly: z.boolean().optional(),
+    }),
+    annotations: annotations(true, false, true),
+  }, async (args: JsonObject) => result(listEffects(args)));
+
+  server.registerTool("kiru_effect_schema", {
+    title: "Effect schema",
+    description: "Param schema (ranges/defaults/hints) for one effect id.",
+    inputSchema: z.strictObject({ id: z.string().max(60) }),
+    annotations: annotations(true, false, true),
+  }, async (args: JsonObject) => result(effectSchema(args)));
+
+  helper("kiru_apply_effects", "Apply schema-validated effects",
+    "Schema-validated effect stack patch; errors name legal ranges. Dry-run unless apply=true.",
+    {
+      clipId: z.string().max(80),
+      stack: z.array(looseObject).min(1).max(20),
+      transition: looseObject.optional(),
+    },
+    (args, project) => applyEffectsPlan(args, project));
+
+  server.registerTool("kiru_motion_easing", {
+    title: "Motion easing presets",
+    description: "catalogue: named cubic-bézier presets + model limits. apply-plan: ease clip keyframes by preset. Dry-run unless apply=true.",
+    inputSchema: z.strictObject({
+      action: z.enum(["catalogue", "apply-plan"]),
+      ...stateArgs,
+      clipId: z.string().max(80).optional(),
+      preset: z.string().max(40).optional(),
+      target: z.enum(["motion", "speed"]).optional(),
+      mode: z.enum(["model", "custom-quadratic"]).optional(),
+      segmentIndex: z.number().int().min(0).optional(),
+      apply: z.boolean().optional(),
+      ...responseArgs,
+    }),
+    annotations: annotations(false, true),
+  }, async (args: JsonObject) => {
+    if (args.action === "catalogue") return result(easingCatalogue());
+    const state = resolveState(args);
+    const built = easingApplyPlan(args, state.project);
+    if (!boolArg(args.apply, "apply") || !built.plan) {
+      return result({ ...built, applied: false, responseMode: args.responseMode ?? "compact", revision: state.revision, projectHash: hashJson(state.project) });
+    }
+    const applied = applyEditPlan(state.project, built.plan, args.responseMode ?? "compact");
+    const committed = commitState(state, applied.project, applied.info.title);
+    return result(stateResult(committed.state, { ...built, applied: true, applyInfo: applied.info, checkpoint: committed.checkpoint }, responseOptions(args)));
+  });
+
+  server.registerTool("kiru_recipe", {
+    title: "Edit recipes",
+    description: "Shareable look+motion+caption+beat JSON: validate / export from clip / apply-plan onto clipIds (default all). Dry-run unless apply=true.",
+    inputSchema: z.strictObject({
+      action: z.enum(["validate", "export", "apply-plan"]),
+      ...stateArgs,
+      recipe: looseObject.optional(),
+      clipId: z.string().max(80).optional(),
+      clipIds: z.array(z.string().max(80)).max(100).optional(),
+      name: z.string().max(80).optional(),
+      audioSignals: audioArg,
+      apply: z.boolean().optional(),
+      ...responseArgs,
+    }),
+    annotations: annotations(false, true),
+  }, async (args: JsonObject) => {
+    if (args.action === "validate") {
+      const { recipe, warnings, bytes } = validateRecipe(args.recipe);
+      return result({ ok: true, recipe, warnings, bytes });
+    }
+    const state = resolveState(args);
+    if (args.action === "export") return result(recipeExport(args, state.project));
+    const built = recipeApplyPlan(args, state.project);
+    if (!boolArg(args.apply, "apply") || !built.plan) {
+      return result({ ...built, applied: false, responseMode: args.responseMode ?? "compact", revision: state.revision, projectHash: hashJson(state.project) });
+    }
+    const applied = applyEditPlan(state.project, built.plan, args.responseMode ?? "compact");
+    const committed = commitState(state, applied.project, applied.info.title);
+    return result(stateResult(committed.state, { ...built, applied: true, applyInfo: applied.info, checkpoint: committed.checkpoint }, responseOptions(args)));
+  });
 
   server.registerTool("kiru_create_checkpoint", {
     title: "Create state checkpoint",

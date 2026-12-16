@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KIRU Motion Lab — Graph Editor Prototype</title>
+<style>
+*{box-sizing:border-box;margin:0}body{font-family:-apple-system,"SF Pro Display",Inter,system-ui,sans-serif;background:#080907;color:#f5f7f0;min-height:100vh;padding:22px}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.logo{font-weight:800;letter-spacing:.14em}.logo i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c6f24e;margin-left:6px}
+.sub{color:#9aa392;font-size:13px;margin-top:3px;letter-spacing:0;font-weight:400}
+.pill{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.09);border-radius:999px;padding:8px 14px;font-size:13px}
+.pill b{color:#c6f24e}
+.grid{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}
+.panel{background:rgba(24,26,22,.72);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);border-radius:22px;padding:18px;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+h2{font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:#aeb8a4;margin-bottom:12px}
+.stage{position:relative;height:430px;border-radius:18px;overflow:hidden;background:radial-gradient(600px 300px at 70% 20%,#33451f,transparent),linear-gradient(160deg,#1b2417,#0d100c 65%)}
+.gridlines{position:absolute;inset:0;background:linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.05) 1px,transparent 1px);background-size:64px 64px}
+.card{position:absolute;left:50%;top:50%;width:300px;height:176px;margin:-88px 0 0 -150px;border-radius:18px;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.55);will-change:transform,opacity;
+background:linear-gradient(180deg,#8fd0ff 0%,#cfeeff 34%,#7fbf4d 35%,#4d8f2e 100%)}
+.card:before{content:"";position:absolute;inset:auto 0 0;height:46%;background:repeating-linear-gradient(96deg,transparent 0 34px,rgba(60,40,20,.55) 34px 38px),linear-gradient(#69a83e,#3f7a26)}
+.card:after{content:"";position:absolute;left:30px;top:26px;width:46px;height:46px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffd7ea,#f49ac1 60%,#e56aa0);box-shadow:34px 12px 0 -12px #f7b8d4,64px -4px 0 -18px #ffd7ea,18px 30px 0 -16px #f49ac1}
+.caption{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);background:rgba(10,12,8,.72);padding:7px 16px;border-radius:999px;font-weight:800;letter-spacing:.08em;font-size:14px;white-space:nowrap}
+.beats{display:flex;gap:6px;margin:14px 2px 4px}.beat{flex:1;height:26px;border-radius:8px;background:rgba(255,255,255,.06);position:relative}
+.beat:after{content:"";position:absolute;left:50%;top:5px;bottom:5px;width:2px;background:rgba(198,242,78,.45);border-radius:2px}
+.beat.hit{background:rgba(198,242,78,.22)}
+.transport{display:flex;align-items:center;gap:14px;margin-top:12px}
+.play{width:46px;height:46px;border:0;border-radius:50%;background:#c6f24e;color:#10130a;font-size:17px;cursor:pointer;flex:none}
+input[type=range]{flex:1;accent-color:#c6f24e}
+.time{font-variant-numeric:tabular-nums;color:#cbd5bf;font-size:13px;min-width:92px}
+.readout{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
+.stat{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.07);border-radius:14px;padding:10px 12px}
+.stat span{display:block;color:#9aa392;font-size:11px;letter-spacing:.1em;text-transform:uppercase}.stat b{font-size:19px;font-variant-numeric:tabular-nums}
+.presets{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.preset{border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.045);color:#f5f7f0;border-radius:16px;padding:10px;cursor:pointer;text-align:left;font:inherit}
+.preset:hover{border-color:rgba(198,242,78,.5)}.preset.on{background:rgba(198,242,78,.16);border-color:#c6f24e}
+.preset b{display:block;font-size:13px;margin-top:4px}.preset small{color:#9aa392}
+canvas#graph{width:100%;height:auto;aspect-ratio:2/1;display:block;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.07);border-radius:16px;touch-action:none;cursor:grab}
+.lanes{margin-top:14px;display:grid;gap:8px}
+.lane{display:grid;grid-template-columns:92px 1fr;align-items:center;gap:10px;cursor:pointer}
+.lane label{font-size:13px;color:#cbd5bf}.lane.sel label{color:#c6f24e;font-weight:700}
+.track{position:relative;height:30px;border-radius:999px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.06)}
+.lane.sel .track{border-color:rgba(198,242,78,.55)}
+.kf{position:absolute;top:50%;width:13px;height:13px;background:#c6f24e;transform:translate(-50%,-50%) rotate(45deg);border-radius:3px;box-shadow:0 0 0 3px rgba(198,242,78,.18)}
+.playhead{position:absolute;top:-4px;bottom:-4px;width:2px;background:#fff;border-radius:2px;box-shadow:0 0 10px rgba(255,255,255,.7)}
+.row{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
+.btn{border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#f5f7f0;border-radius:999px;padding:9px 15px;cursor:pointer;font:inherit;font-size:13px}
+.btn.on{background:#c6f24e;color:#10130a;border-color:#c6f24e;font-weight:700}
+code{font-family:ui-monospace,SF Mono,monospace;font-size:12px;color:#cfe8a8;background:rgba(0,0,0,.35);border-radius:12px;padding:10px 12px;display:block;margin-top:12px;white-space:pre-wrap;word-break:break-all}
+.hint{color:#8b9580;font-size:12px;margin-top:10px;line-height:1.5}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+</style></head><body>
+<div class="top"><div><div class="logo">KIRU<i></i></div><div class="sub">Motion Lab — graph editor prototype · Apple × lime</div></div>
+<div class="pill">Segment easing <b id="presetName">Overshoot</b> · cubic-bézier <b id="bez">0.34, 1.56, 0.64, 1</b></div></div>
+
+<div class="grid">
+ <section class="panel"><h2>Preview — clip moves with the curve</h2>
+  <div class="stage"><div class="gridlines"></div><div class="card" id="card"><div class="caption">NEON SAKURA</div></div></div>
+  <div class="beats" id="beats"></div>
+  <div class="transport"><button class="play" id="play" aria-label="Play or pause">▶</button>
+   <input type="range" id="scrub" min="0" max="2" step="0.001" value="0.62"><div class="time" id="time">0.62s / 2.00s</div></div>
+  <div class="readout">
+   <div class="stat"><span>Scale</span><b id="rScale">—</b></div>
+   <div class="stat"><span>Opacity</span><b id="rOpacity">—</b></div>
+   <div class="stat"><span>Position X</span><b id="rPos">—</b></div>
+  </div>
+  <h2 style="margin-top:18px">Procedural stagger — one curve, twelve copies (Cavalry falloff idea)</h2>
+  <div id="stagger" style="display:flex;gap:10px;align-items:center;height:54px;padding:0 4px"></div>
+  <code style="margin-top:4px">scale = 1 + 0.9 * ease(clamp(t*1.4 - index*0.07)) * falloff(index)</code>
+  <div class="row"><button class="btn on" id="beatPulse">Beat pulse: on</button>
+  <span class="hint" style="margin:0">Procedural layer (Cavalry/Alight idea): measured beats add a small scale pulse on top of keyframes. Deterministic, labelled, toggleable.</span></div>
+ </section>
+
+ <section class="panel"><h2>Named easing — starters pick a feel</h2>
+  <div class="presets" id="presets"></div>
+  <h2>Graph editor — drag the lime handles</h2>
+  <canvas id="graph" width="640" height="320"></canvas>
+  <div class="lanes" id="lanes"></div>
+  <div class="row"><button class="btn" id="copy">Copy preset JSON</button><button class="btn" id="reset">Reset keyframes</button></div>
+  <code id="json"></code>
+  <p class="hint">Overshoot (y &gt; 1) and Anticipation (y &lt; 0) are impossible in KIRU today: one quadratic control point with cy clamped 0–1. This prototype uses Lottie-style cubic handles per segment — the same numbers an MCP tool can send.</p>
+ </section>
+</div>
+
+<script>
+const DUR=2, BEATS=[0,.5,1,1.5];
+const PRESETS=[
+ {id:'snap',name:'Fast-Out Snap',desc:'zoom reveals · text pop',b:[.12,.9,.22,1]},
+ {id:'overshoot',name:'Overshoot',desc:'bouncy text · icons',b:[.34,1.56,.64,1]},
+ {id:'anticipation',name:'Anticipation',desc:'pull-back, then exit',b:[.55,-.45,.75,.9]},
+ {id:'scurve',name:'S-Curve',desc:'pans · velocity ramps',b:[.65,0,.35,1]},
+ {id:'smooth',name:'Smooth',desc:'gentle ease both ways',b:[.42,0,.58,1]},
+ {id:'linear',name:'Linear',desc:'constant speed',b:[0,0,1,1]},
+];
+// keyframes per property: t seconds, v value. Segment easing = current cubic.
+const PROPS={
+ scale:{label:'Scale',unit:'%',min:40,max:160,kfs:[{t:0,v:62},{t:.9,v:118},{t:2,v:100}]},
+ opacity:{label:'Opacity',unit:'%',min:0,max:100,kfs:[{t:0,v:0},{t:.55,v:100},{t:2,v:100}]},
+ posx:{label:'Position X',unit:'%',min:-40,max:40,kfs:[{t:0,v:-26},{t:1.15,v:7},{t:2,v:0}]},
+};
+let bez=[...PRESETS[1].b], presetId='overshoot', sel='scale', t=0.62, playing=false, beatOn=true, last=0;
+const $=id=>document.getElementById(id);
+// cubic-bezier easing: solve x(u)=x for u (bisection), return y(u). y may leave [0,1].
+function ease(x,[x1,y1,x2,y2]){
+ if(x<=0)return 0; if(x>=1)return 1;
+ const cx=u=>3*(1-u)**2*u*x1+3*(1-u)*u*u*x2+u**3;
+ const cy=u=>3*(1-u)**2*u*y1+3*(1-u)*u*u*y2+u**3;
+ let lo=0,hi=1; for(let i=0;i<40;i++){const m=(lo+hi)/2; cx(m)<x?lo=m:hi=m;}
+ return cy((lo+hi)/2);
+}
+function valueAt(prop,time){
+ const k=PROPS[prop].kfs;
+ if(time<=k[0].t)return k[0].v;
+ for(let i=0;i<k.length-1;i++){const a=k[i],b=k[i+1];
+  if(time<=b.t){const u=(time-a.t)/(b.t-a.t);return a.v+(b.v-a.v)*ease(u,bez);}}
+ return k[k.length-1].v;
+}
+function beatPulse(time){ // deterministic: strongest right on a beat, decays fast
+ let p=0; for(const b of BEATS){const d=Math.abs(time-b); p=Math.max(p,Math.max(0,1-d/0.14));}
+ return beatOn?1+p*p*0.045:1;
+}
+// presets UI with mini curve previews
+for(const p of PRESETS){
+ const btn=document.createElement('button');btn.className='preset'+(p.id===presetId?' on':'');btn.dataset.id=p.id;
+ btn.innerHTML=`<canvas width="120" height="54" style="width:100%;height:42px"></canvas><b>${p.name}</b><small>${p.desc}</small>`;
+ btn.onclick=()=>{bez=[...p.b];presetId=p.id;sync();};
+ $('presets').appendChild(btn);
+ const c=btn.querySelector('canvas').getContext('2d');
+ c.strokeStyle='rgba(255,255,255,.14)';c.strokeRect(8,6,104,42);
+ c.beginPath();for(let i=0;i<=40;i++){const x=i/40,y=ease(x,p.b);const px=8+x*104,py=48-Math.max(-.25,Math.min(1.35,y))/1.6*42-4;i?c.lineTo(px,py):c.moveTo(px,py);}
+ c.strokeStyle='#c6f24e';c.lineWidth=2.5;c.stroke();
+}
+// lanes
+for(const [id,p] of Object.entries(PROPS)){
+ const d=document.createElement('div');d.className='lane'+(id===sel?' sel':'');d.dataset.id=id;
+ d.innerHTML=`<label>${p.label}</label><div class="track">${p.kfs.map(k=>`<span class="kf" style="left:${k.t/DUR*100}%"></span>`).join('')}<span class="playhead"></span></div>`;
+ d.onclick=()=>{sel=id;sync();};$('lanes').appendChild(d);
+}
+for(let i=0;i<4;i++){const b=document.createElement('div');b.className='beat';$('beats').appendChild(b);}
+for(let i=0;i<12;i++){const d=document.createElement('div');d.style.cssText='flex:1;height:34px;border-radius:10px;background:linear-gradient(160deg,#c6f24e,#7fae2e);transform-origin:center';$('stagger').appendChild(d);}
+// graph
+const g=$('graph'),ctx=g.getContext('2d');
+const GX=x=>70+x*500, GY=y=>285-(y+0.45)/2.2*250; // y range -0.45..1.75 so overshoot/anticipation handles stay visible
+function drawGraph(){
+ ctx.clearRect(0,0,640,320);
+ ctx.strokeStyle='rgba(255,255,255,.10)';ctx.lineWidth=1;
+ for(const y of [0,.5,1]){ctx.beginPath();ctx.moveTo(GX(0),GY(y));ctx.lineTo(GX(1),GY(y));ctx.stroke();
+  ctx.fillStyle='#8b9580';ctx.font='20px -apple-system,sans-serif';ctx.fillText(y.toFixed(1),18,GY(y)+7);}
+ ctx.fillStyle='#8b9580';ctx.fillText('time →',GX(1)-74,312);
+ // property value curve (normalised) faint
+ const p=PROPS[sel];ctx.beginPath();
+ for(let i=0;i<=100;i++){const tt=i/100*DUR,v=(valueAt(sel,tt)-p.min)/(p.max-p.min);
+  const px=GX(i/100),py=GY(Math.max(-.18,Math.min(1.25,v)));i?ctx.lineTo(px,py):ctx.moveTo(px,py);}
+ ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=2;ctx.stroke();
+ // easing curve
+ ctx.beginPath();for(let i=0;i<=100;i++){const x=i/100,y=ease(x,bez);
+  const px=GX(x),py=GY(y);i?ctx.lineTo(px,py):ctx.moveTo(px,py);}
+ ctx.strokeStyle='#c6f24e';ctx.lineWidth=4;ctx.lineCap='round';ctx.stroke();
+ // handles
+ const pts=[[0,0],[bez[0],bez[1]],[bez[2],bez[3]],[1,1]];
+ ctx.strokeStyle='rgba(198,242,78,.55)';ctx.lineWidth=2;
+ ctx.beginPath();ctx.moveTo(GX(0),GY(0));ctx.lineTo(GX(bez[0]),GY(bez[1]));ctx.stroke();
+ ctx.beginPath();ctx.moveTo(GX(1),GY(1));ctx.lineTo(GX(bez[2]),GY(bez[3]));ctx.stroke();
+ for(const [x,y] of pts){ctx.beginPath();ctx.arc(GX(x),GY(y),10,0,7);ctx.fillStyle='#10130a';ctx.fill();
+  ctx.strokeStyle='#c6f24e';ctx.lineWidth=3;ctx.stroke();}
+ // playhead dot on easing curve (segment-local progress of selected prop)
+ ctx.beginPath();ctx.arc(GX(t/DUR),GY(ease(t/DUR,bez)),7,0,7);ctx.fillStyle='#fff';ctx.fill();
+ ctx.fillStyle='#cbd5bf';ctx.font='600 20px -apple-system,sans-serif';
+ ctx.fillText(`${p.label} value (faint) · easing (lime)`,GX(0),26);
+}
+let drag=null;
+function graphPos(e){const r=g.getBoundingClientRect();
+ return {x:((e.clientX-r.left)/r.width*640-70)/500,y:((285-(e.clientY-r.top)/r.height*320)/250*2.2)-0.45};}
+g.addEventListener('pointerdown',e=>{const m=graphPos(e);
+ const d1=Math.hypot(m.x-bez[0],m.y-bez[1]),d2=Math.hypot(m.x-bez[2],m.y-bez[3]);
+ drag=d1<d2?0:1;g.setPointerCapture(e.pointerId);moveHandle(e);});
+g.addEventListener('pointermove',e=>{if(drag!==null)moveHandle(e);});
+g.addEventListener('pointerup',()=>drag=null);
+function moveHandle(e){const m=graphPos(e);
+ bez[drag*2]=Math.max(0,Math.min(1,m.x));
+ bez[drag*2+1]=Math.max(-.6,Math.min(1.8,m.y));
+ presetId='custom';sync();}
+function sync(){
+ document.querySelectorAll('.preset').forEach(b=>b.classList.toggle('on',b.dataset.id===presetId));
+ document.querySelectorAll('.lane').forEach(l=>l.classList.toggle('sel',l.dataset.id===sel));
+ const name=PRESETS.find(p=>p.id===presetId)?.name||'Custom';
+ $('presetName').textContent=name;
+ $('bez').textContent=bez.map(v=>v.toFixed(2)).join(', ');
+ const s=valueAt('scale',t)*beatPulse(t),o=Math.max(0,Math.min(100,valueAt('opacity',t))),x=valueAt('posx',t);
+ $('card').style.transform=`translate(${x*3.2}px,0) scale(${s/100})`;
+ $('card').style.opacity=o/100;
+ $('rScale').textContent=s.toFixed(0)+'%';$('rOpacity').textContent=o.toFixed(0)+'%';$('rPos').textContent=x.toFixed(1)+'%';
+ $('time').textContent=`${t.toFixed(2)}s / 2.00s`;$('scrub').value=t;
+ document.querySelectorAll('.playhead').forEach(p=>p.style.left=(t/DUR*100)+'%');
+ [...$('beats').children].forEach((b,i)=>b.classList.toggle('hit',Math.abs(t-BEATS[i%4])<.09&&i===Math.min(3,Math.floor(t*2))));
+ $('json').textContent=JSON.stringify({kiruPreset:name.toLowerCase().replaceAll(' ','-'),
+   easing:{type:'cubic-bezier',points:bez.map(v=>+v.toFixed(3))},
+   property:sel,keyframes:PROPS[sel].kfs});
+ [...$('stagger').children].forEach((d,i)=>{const u=Math.max(0,Math.min(1,t*1.4-i*0.07));
+  const fall=1-Math.abs(i-5.5)/11; d.style.transform=`scaleY(${0.25+Math.abs(ease(u,bez))*fall})`;
+  d.style.opacity=0.35+0.65*u;});
+ drawGraph();
+}
+$('scrub').addEventListener('input',e=>{t=+e.target.value;sync();});
+$('play').onclick=()=>{playing=!playing;$('play').textContent=playing?'❚❚':'▶';last=performance.now();};
+$('beatPulse').onclick=e=>{beatOn=!beatOn;e.target.textContent='Beat pulse: '+(beatOn?'on':'off');e.target.classList.toggle('on',beatOn);sync();};
+$('copy').onclick=async e=>{try{await navigator.clipboard.writeText($('json').textContent);e.target.textContent='Copied ✓';}
+ catch{e.target.textContent='Select JSON below';}setTimeout(()=>e.target.textContent='Copy preset JSON',1400);};
+$('reset').onclick=()=>{t=.62;bez=[...PRESETS[1].b];presetId='overshoot';sync();};
+function loop(now){if(playing){t+=(now-last)/1000;if(t>DUR)t=0;last=now;sync();}requestAnimationFrame(loop);}
+sync();requestAnimationFrame(loop);
+// self-test hook for screenshot/CI: ?test=1 asserts easing maths
+if(location.search.includes('test')){
+ const ok=Math.abs(ease(0,bez))<1e-9&&Math.abs(ease(1,bez)-1)<1e-9
+  &&ease(.7,PRESETS[1].b)>1            // overshoot really overshoots
+  &&ease(.25,PRESETS[2].b)<0           // anticipation really dips
+  &&valueAt('opacity',2)===100;
+ document.title=(ok?'TEST-PASS':'TEST-FAIL')+' '+document.title;
+}
+</script></body></html>

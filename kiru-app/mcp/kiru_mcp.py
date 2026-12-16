@@ -48,6 +48,12 @@ from kiru_ai_core import (  # noqa: E402
     timeline_summary,
     validate_project,
 )
+from kiru_ai_power import (  # noqa: E402
+    apply_easing_preset_plan, apply_effects_plan, beat_velocity_plan,
+    caption_beat_highlight, effect_graph, effect_graph_plan, effect_schema,
+    honest_extend, list_effects, list_motion_presets, recipe_from_clip,
+    recipe_import_plan, shot_match,
+)
 from kiru_ai_analysis import (  # noqa: E402
     analyze_audio,
     analyze_video,
@@ -62,15 +68,18 @@ from kiru_ai_analysis import (  # noqa: E402
     editing_evidence,
     storyboard_project,
     transcript_text,
+    beat_cut_plan_ops,
+    dead_air_ranges,
+    punch_in_plan,
 )
 
 SERVER_NAME = "kiru-ai"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.3.0"
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 AI_GUIDE = """# How an AI should edit with KIRU
 
-1. Call kiru_status, then kiru_open_project. Never guess clip ids or times.
+1. Call kiru_status, then kiru_open_project (or kiru_create_project to start blank). Never guess clip ids or times.
 2. Text-only model: call kiru_get_understanding_bundle first. It gives the
    timeline, transcript with timestamps, textual storyboard (shots, colour,
    motion, camera estimate, quality flags), audio silence/beat/loudness
@@ -91,7 +100,14 @@ AI_GUIDE = """# How an AI should edit with KIRU
    includeText/includeSignals/includeWords only when extra bytes are needed.
    Beat accents preserve timing; beat-cut suggestions are separate and
    speech-checked.
-8. Safety: paths must stay inside the server's --root allowlist. There is
+8. AI-power tools (1.3.0): kiru_beat_velocity (named speed shapes locked to
+   beats), kiru_honest_extend (stretch/borrow, never generated frames),
+   kiru_shot_match, kiru_caption_beat_highlight, kiru_edit_recipe,
+   kiru_list_effects/kiru_effect_schema/kiru_apply_effects (discover legal
+   ranges, do not guess), kiru_list_motion_presets/kiru_apply_easing_preset,
+   kiru_get_effect_graph/kiru_plan_effect_graph. All plan-first: dry-run
+   unless apply=true.
+9. Safety: paths must stay inside the server's --root allowlist. There is
    no shell tool. True 9:16 export is not built; 9:16 is preview-only.
    Clip-owned audio is not mixed into export; A1 audio clips are.
 """
@@ -644,6 +660,31 @@ class KiruTools:
             raise KiruError("kiru_open_project needs projectPath.")
         return self.session.open_project(args["projectPath"])
 
+    def create_project(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Start blank (research #1: outside AI could not create a project)."""
+        if not args.get("projectPath"):
+            raise KiruError("kiru_create_project needs projectPath (new .json inside a root). Example: {\"projectPath\":\".../my-edit.json\",\"title\":\"My edit\"}")
+        path = self.session.guard.resolve(args["projectPath"], must_exist=False, kind="file")
+        if path.exists() and not _bool_arg(args, "overwrite", False):
+            raise KiruError(f"{path} already exists; pass overwrite=true to replace it, or kiru_open_project to open it.")
+        title = args.get("title") or "Untitled KIRU project"
+        if not isinstance(title, str) or not title.strip():
+            raise KiruError("title must be a non-empty string.")
+        aspect = args.get("aspect", "16:9")
+        if aspect not in {"16:9", "9:16"}:
+            raise KiruError("aspect must be '16:9' or '9:16' (9:16 preview-only).")
+        project = {
+            "title": title.strip(), "fps": 30, "width": 1280, "height": 720,
+            "aspect": aspect, "bin": [], "clips": [], "audioClips": [],
+            "hiddenTracks": {},
+        }
+        ensure_valid(project, self.session.guard)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save_project(path, project)
+        opened = self.session.open_project(str(path))
+        return {**opened, "created": True,
+                "nextSteps": ["kiru_add_media for each clip, then an edit plan with add_clip ops."]}
+
     def list_media(self, args: dict[str, Any]) -> dict[str, Any]:
         _, project = self.session.ensure_project(args)
         rows = media_rows(project, self.session.guard, probe=_bool_arg(args, "probe", False))
@@ -850,7 +891,7 @@ class KiruTools:
 
     def understanding_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
         _, project = self.session.ensure_project(args)
-        detail = args.get("detail", "standard")
+        detail = args.get("detail", "summary")  # summary-by-default (token efficiency)
         if detail not in {"summary", "standard", "full"}:
             raise KiruError("detail must be summary, standard, or full.")
         mode = _response_mode(args) if "responseMode" in args else ("full" if detail == "full" else "compact")
@@ -969,6 +1010,8 @@ class KiruTools:
                     "kind": evidence["kind"],
                     "opening": evidence["opening"],
                     "ending": evidence["ending"],
+                    "hookAudit": evidence["hookAudit"],
+                    "pacing": evidence["pacing"],
                     "repeatedInformation": evidence["repeatedInformation"],
                     "unnecessaryPauseCandidates": evidence["unnecessaryPauseCandidates"][:20],
                     "unknowns": evidence["unknowns"],
@@ -1412,10 +1455,18 @@ class KiruTools:
             "loudPeaks": [peak for row in board.get("audio") or [] for peak in row.get("loudPeaks") or []],
             "beatMarkersSec": [beat for row in board.get("audio") or [] for beat in row.get("beatMarkersSec") or []],
         }
+        full_evidence = editing_evidence(transcript["cues"], board, audio_evidence)
+        evidence = full_evidence if _response_mode(args) == "full" else {
+            "kind": full_evidence["kind"], "hookAudit": full_evidence["hookAudit"],
+            "pacing": full_evidence["pacing"], "opening": full_evidence["opening"],
+            "ending": full_evidence["ending"], "unknowns": full_evidence["unknowns"],
+            "note": "Compact evidence; responseMode=full for hook-payoff/continuity detail.",
+        }
         return {
             "highlights": candidates[:max_items],
             "method": "Deterministic transcript hook + loudness + scene-cut scoring; no semantic model.",
-            "evidence": editing_evidence(transcript["cues"], board, audio_evidence),
+            "evidence": evidence,
+            "punchInPlan": punch_in_plan(project, candidates[0]["startSec"], reason="Punch-in on top highlight start") if candidates else None,
         }
 
     def suggest_beat_cuts(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1509,6 +1560,15 @@ class KiruTools:
                 "cutSuggestion": cut_suggestion,
                 "reason": "Audio onset/beat marker.",
             })
+        chained = beat_cut_plan_ops(
+            project,
+            [{"clipId": c["clipId"], "timeSec": c["timeSec"]} for c in cut_suggestions],
+        ) if mode in {"cuts", "both"} else {"operations": [], "skippedBeats": []}
+        cut_plan = {
+            "title": "Beat-locked cuts",
+            "rationale": "Speech-checked splits chained with explicit ids so offsets stay correct after each split.",
+            "operations": chained["operations"],
+        } if chained["operations"] else None
         accent_plan = {
             "title": "Beat accents",
             "rationale": "Apply beat look only where an existing clip start is already near a measured onset. This does not create or move cuts.",
@@ -1521,8 +1581,13 @@ class KiruTools:
             "accentPlan": accent_plan,
             "plan": accent_plan,
             "cutSuggestions": cut_suggestions,
-            "note": "Beat accents preserve existing timing. Genuine beat-cut suggestions are speech-checked and returned individually; no cut is forced through speech.",
+            "cutPlan": cut_plan,
+            "skippedBeats": chained["skippedBeats"],
+            "note": "Beat accents preserve existing timing. cutPlan chains speech-checked beat splits into one applyable plan; no cut is forced through speech.",
         }
+        if cut_plan:
+            result["cutPlanDryRun"] = self.session.apply_plan(
+                cut_plan, dry_run=True, response_mode=_response_mode(args))
         if operations:
             result["dryRun"] = self.session.apply_plan(
                 accent_plan, dry_run=True, response_mode=_response_mode(args)
@@ -1537,6 +1602,9 @@ class KiruTools:
         _, project = self.session.ensure_project(args)
         min_pause = optional_number(args.get("minPauseSec"), "minPauseSec", 0.7, minimum=0.2, maximum=10)
         padding = optional_number(args.get("paddingSec"), "paddingSec", 0.18, minimum=0, maximum=2)
+        target_gap = (optional_number(args.get("targetGapSec"), "targetGapSec", 0, minimum=0, maximum=2)
+                      if "targetGapSec" in args else None)
+        remove_fillers = _bool_arg(args, "removeFillers", False)
         transcript = project_transcript(
             project, self.session.guard,
             transcribe_missing=_bool_arg(args, "transcribeMissing", True),
@@ -1546,61 +1614,49 @@ class KiruTools:
         )
         cues = transcript["cues"]
         if len(cues) < 2:
-            raise KiruError("Tighten pauses needs at least two transcript cues. Transcribe first.")
-        keep: list[tuple[float, float]] = []
+            return {"removedPauses": [], "plan": None, "safe": True,
+                    "note": "Fewer than two timed cues; nothing to tighten."}
         total = timeline_geometry(project)["total"]
-        current_start = max(0.0, cues[0]["startSec"] - padding)
-        current_end = min(total, cues[0]["endSec"] + padding)
-        removed = []
-        for previous, cue in zip(cues, cues[1:]):
-            gap = cue["startSec"] - previous["endSec"]
-            if gap >= min_pause:
-                keep.append((current_start, current_end))
-                removed.append({
-                    "startSec": round3(previous["endSec"] + padding),
-                    "endSec": round3(cue["startSec"] - padding),
-                    "durationSec": round3(gap - 2 * padding),
-                    "after": previous["text"], "before": cue["text"],
-                })
-                current_start = max(0.0, cue["startSec"] - padding)
-            current_end = min(total, cue["endSec"] + padding)
-        keep.append((current_start, current_end))
-        if not removed:
-            return {"removedPauses": [], "plan": None,
-                    "note": f"No transcript pause reached {min_pause:.2f}s."}
+        dead = dead_air_ranges(
+            cues, total_sec=total, min_pause=min_pause, padding=padding,
+            target_gap=target_gap, remove_fillers=remove_fillers,
+        )
+        if not dead["removed"]:
+            return {"removedPauses": [], "plan": None, "safe": True,
+                    "note": f"No pause reached {min_pause:.2f}s"
+                            + (" and no cuttable filler found." if remove_fillers else ".")}
         audio_clips = project.get("audioClips") or []
         clips = project.get("clips") or []
         if audio_clips and clips:
             return {
-                "removedPauses": removed,
-                "plan": None,
-                "safe": False,
+                "removedPauses": dead["removed"], "plan": None, "safe": False,
                 "warning": (
                     "Speech is on separate A1 audio over video. Removing internal pauses "
                     "from only one track would desync picture and voice, so KIRU did not "
-                    "build an unsafe plan. Split both tracks at the listed pauses or use "
-                    "clip-owned audio for automatic tightening."
+                    "build an unsafe plan."
                 ),
-                "signals": transcript["signals"],
             }
         ranges = []
-        for start, end in keep:
-            ranges.extend(self._timeline_range_to_select(project, start, end))
+        for row in dead["keepRangesSec"]:
+            ranges.extend(self._timeline_range_to_select(project, row["startSec"], row["endSec"]))
         if not ranges:
             raise KiruError("No keep-ranges could be mapped onto video clips.")
         plan = {
             "title": "Tighten pauses",
-            "rationale": f"Remove {len(removed)} transcript pauses >= {min_pause:.2f}s, keeping {padding:.2f}s padding.",
+            "rationale": f"Shorten {len(dead['removed'])} dead-air/filler ranges "
+                         f"({dead['removedSec']}s removed)"
+                         + (f", gaps shortened to {target_gap}s." if target_gap is not None
+                            else f", keeping {padding:.2f}s padding."),
             "operations": [{
                 "op": "select_ranges", "ranges": ranges, "clearAudio": False,
-                "reason": "Keep speech ranges; remove measured pauses.",
+                "reason": "Keep speech ranges; remove measured dead air.",
             }],
         }
         result = {
-            "removedPauses": removed,
-            "keepRangesSec": [{"startSec": round3(a), "endSec": round3(b)} for a, b in keep],
-            "plan": plan,
-            "safe": True,
+            "removedPauses": dead["removed"], "removedSec": dead["removedSec"],
+            "keepRangesSec": dead["keepRangesSec"],
+            "fillerTimingNote": dead["fillerTimingNote"],
+            "plan": plan, "safe": True,
             "dryRun": self.session.apply_plan(plan, dry_run=True, response_mode=_response_mode(args)),
         }
         if _bool_arg(args, "apply", False):
@@ -1850,6 +1906,137 @@ class KiruTools:
         return result
 
 
+    # -- round 10 AI-power tools -------------------------------------------
+    def _finish_plan(self, args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        plan = result.get("plan")
+        if plan:
+            result["dryRun"] = self.session.apply_plan(
+                plan, dry_run=True, response_mode=_response_mode(args))
+            if _bool_arg(args, "apply", False):
+                result["applied"] = self.session.apply_plan(
+                    plan, dry_run=False, response_mode=_response_mode(args))
+        elif _bool_arg(args, "apply", False):
+            raise KiruError("Nothing applyable in this result (see options/notes); "
+                            "nothing was changed.")
+        return result
+
+    def beat_velocity(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        clip_id = args.get("clipId")
+        offsets = args.get("beatOffsetsSec")
+        if offsets is None and args.get("beatsSec") is not None:
+            geom = timeline_geometry(project)
+            index = next((i for i, c in enumerate(project.get("clips") or [])
+                          if c.get("id") == clip_id), None)
+            if index is None:
+                raise KiruError(f"Unknown clipId {clip_id!r}; call kiru_get_timeline.")
+            start = geom["starts"][index]
+            offsets = [float(b) - start for b in args["beatsSec"]]
+        if not isinstance(offsets, list) or not offsets:
+            raise KiruError("Provide beatOffsetsSec (from clip start) or beatsSec "
+                            "(timeline seconds, e.g. audio.beatMarkersSec from "
+                            "kiru_get_understanding_bundle).")
+        result = beat_velocity_plan(project, clip_id, args.get("shape", ""),
+                                    offsets, fps=int(project.get("fps") or 30))
+        return self._finish_plan(args, result)
+
+    def honest_extend_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        if args.get("targetDurationSec") is None:
+            raise KiruError("kiru_honest_extend needs targetDurationSec "
+                            "(the beat/cut point the clip must reach).")
+        result = honest_extend(project, args.get("clipId"),
+                               args["targetDurationSec"], args.get("option"))
+        return self._finish_plan(args, result)
+
+    def shot_match_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        if not isinstance(args.get("referenceStats"), dict) or \
+                not isinstance(args.get("targetStats"), dict):
+            raise KiruError("Provide referenceStats and targetStats with meanRgb "
+                            "(storyboard shots carry measured meanRgb).")
+        result = shot_match(args["referenceStats"], args["targetStats"],
+                            args.get("clipId"))
+        return self._finish_plan(args, result)
+
+    def caption_beat_highlight_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        words = args.get("words")
+        if words is None and isinstance(args.get("cues"), list):
+            words = [w for cue in args["cues"] if isinstance(cue, dict)
+                     for w in (cue.get("words") or [])]
+        result = caption_beat_highlight(words or [], args.get("beatsSec") or [],
+                                        args.get("style", "lime-pop"))
+        clip_id = args.get("clipId")
+        if clip_id:
+            # Applyable part today: cues + caption animation. Per-word
+            # highlight timings stay in the plan, labelled as model limit.
+            cues, seen = [], set()
+            for row in result["words"]:
+                key = (row["startSec"], row["text"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                cues.append({"start": row["startSec"], "end": row["endSec"],
+                             "text": row["text"][:42]})
+            result["plan"] = {
+                "title": "Caption beat-highlight (cues + pop)",
+                "rationale": "Word cues snapped plan; per-word highlight "
+                             "keyframes are model work, labelled in result.",
+                "operations": [
+                    {"op": "set_auto_captions", "clipId": clip_id, "cues": cues,
+                     "reason": "Word-timed cues for beat highlight."},
+                    {"op": "patch_clip", "clipId": clip_id,
+                     "patch": {"captionAnim": result["stylePreset"]["anim"]},
+                     "reason": "Caption style preset animation."},
+                ],
+            }
+            return self._finish_plan(args, result)
+        return result
+
+    def edit_recipe_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        action = args.get("action")
+        if action == "export":
+            return recipe_from_clip(project, args.get("clipId"),
+                                    args.get("name") or "KIRU recipe")
+        if action == "import":
+            result = recipe_import_plan(args.get("recipe"), args.get("clipId"))
+            return self._finish_plan(args, result)
+        raise KiruError("action must be 'export' or 'import'. Example: "
+                        "{\"action\":\"export\",\"clipId\":\"clip-1\"}")
+
+    def list_effects_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        return list_effects(args.get("category"), args.get("tag"))
+
+    def effect_schema_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        return effect_schema(args.get("effectId"))
+
+    def apply_effects_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, _project = self.session.ensure_project(args)
+        result = apply_effects_plan(args.get("clipId"), args.get("stack"))
+        return self._finish_plan(args, result)
+
+    def list_motion_presets_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        return list_motion_presets()
+
+    def apply_easing_preset_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        segment = args.get("segment", 0)
+        result = apply_easing_preset_plan(project, args.get("clipId"),
+                                          args.get("preset", ""), segment)
+        return self._finish_plan(args, result)
+
+    def get_effect_graph_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        return effect_graph(project, args.get("clipId"))
+
+    def plan_effect_graph_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        _, project = self.session.ensure_project(args)
+        result = effect_graph_plan(project, args.get("clipId"), args.get("ops"))
+        return self._finish_plan(args, result)
+
+
     def undo(self, args: dict[str, Any]) -> dict[str, Any]:
         path, current = self.session.ensure_project(args)
         if not self.session.undo_stack:
@@ -2026,6 +2213,13 @@ def build_tools(session: KiruSession) -> dict[str, dict[str, Any]]:
               "Open and validate a project JSON inside an allowlisted root. Example: {\"projectPath\":\"/path/project.json\"}",
               _schema({"projectPath": PROJECT_PATH}, ["projectPath"]),
               tools.open_project, read_only=False, idempotent=True),
+        _tool("kiru_create_project", "Create blank KIRU project",
+              "Create a new empty project JSON inside a root and open it. Example: {\"projectPath\":\".../edit.json\",\"title\":\"My edit\"}",
+              _schema({"projectPath": PROJECT_PATH, "title": _str("Project title."),
+                       "aspect": _enum(["16:9", "9:16"], "Aspect (9:16 preview-only)."),
+                       "overwrite": _bool("Replace existing file.", False)},
+                      ["projectPath"]),
+              tools.create_project, read_only=False),
         _tool("kiru_list_media", "List media bin",
               "List stable media ids, durations, dimensions and audio presence. Example: {\"probe\":true}",
               _schema({"projectPath": PROJECT_PATH, "probe": _bool("Re-probe files with ffprobe.", False),
@@ -2156,8 +2350,10 @@ def build_tools(session: KiruSession) -> dict[str, dict[str, Any]]:
         _tool("kiru_tighten_pauses", "Tighten pauses",
               "Remove measured transcript pauses when safe; refuses unsafe A1/video desync. Dry-run unless apply=true.",
               _schema({"projectPath": PROJECT_PATH, "apply": _bool("Apply generated plan.", False),
-                       "minPauseSec": _num("Minimum pause to remove."),
+                       "minPauseSec": _num("Minimum pause to shorten."),
                        "paddingSec": _num("Speech padding to keep."),
+                       "targetGapSec": _num("Shorten gaps TO this length (keeps a breath)."),
+                       "removeFillers": _bool("Cut um/uh fillers with word timings.", False),
                        "transcribeMissing": _bool("Run Whisper if needed.", True),
                        "model": _enum(["tiny.en", "base.en"], "Local Whisper model."), **response_props}),
               tools.tighten_pauses, read_only=False, destructive=True),
@@ -2177,6 +2373,89 @@ def build_tools(session: KiruSession) -> dict[str, dict[str, Any]]:
                        "clearAudio": _bool("Clear A1 audio in the short.", False), **response_props},
                       ["ranges"]),
               tools.make_short, read_only=False, destructive=True),
+
+        _tool("kiru_beat_velocity", "Beat-locked velocity preset",
+              "Named speed shape (whip-in|impact-freeze|slow-mo-glide|s-curve-exit) as speed keyframes locked to beats, duration preserved. Dry-run unless apply=true. Example: {\"clipId\":\"clip-1\",\"shape\":\"whip-in\",\"beatOffsetsSec\":[2,4,6]}",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id."),
+                       "shape": _enum(["whip-in", "impact-freeze", "slow-mo-glide", "s-curve-exit"], "Velocity shape."),
+                       "beatOffsetsSec": {"type": "array", "items": {"type": "number"}, "description": "Beat seconds from clip start."},
+                       "beatsSec": {"type": "array", "items": {"type": "number"}, "description": "Beat seconds on timeline."},
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["clipId", "shape"]),
+              tools.beat_velocity, read_only=False, destructive=True),
+        _tool("kiru_honest_extend", "Honest Extend (stretch, never fake)",
+              "Clip too short for the beat: borrow real frames, speed-ease tail (labelled time-stretch), or freeze+zoom plan. Zero generated frames. Dry-run unless apply=true.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id."),
+                       "targetDurationSec": _num("Duration the clip must reach."),
+                       "option": _enum(["borrow-frames", "speed-ease-tail", "freeze-zoom"], "Chosen option; default best applyable."),
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["clipId", "targetDurationSec"]),
+              tools.honest_extend_tool, read_only=False, destructive=True),
+        _tool("kiru_shot_match", "Shot-match colour",
+              "Deterministic colour patch matching target meanRgb to reference, with simulated ΔE before/after. Stats from storyboard shots. Dry-run unless apply=true.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip to patch (optional)."),
+                       "referenceStats": {"type": "object", "description": "{meanRgb:[r,g,b], contrast?}"},
+                       "targetStats": {"type": "object", "description": "{meanRgb:[r,g,b], contrast?}"},
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["referenceStats", "targetStats"]),
+              tools.shot_match_tool, read_only=False, destructive=True),
+        _tool("kiru_caption_beat_highlight", "Caption beat-highlight plan",
+              "Word timings snapped to measured beats with a kinetic style preset (lime-pop|white-bold|amber-pulse). Per-word highlight is plan-only until caption-animator model lands; cues+anim applyable.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id (optional, enables apply)."),
+                       "words": {"type": "array", "items": {"type": "object"}, "description": "[{text,startSec,endSec}]"},
+                       "cues": {"type": "array", "items": {"type": "object"}, "description": "Transcript cues with words[]."},
+                       "beatsSec": {"type": "array", "items": {"type": "number"}, "description": "Measured beat seconds."},
+                       "style": _enum(["lime-pop", "white-bold", "amber-pulse"], "Caption style."),
+                       "apply": _bool("Apply cues+anim plan.", False), **response_props},
+                      ["beatsSec"]),
+              tools.caption_beat_highlight_tool, read_only=False, destructive=True),
+        _tool("kiru_edit_recipe", "Edit recipe export/import",
+              "Shareable <5KB JSON recipe (curve+look+caption+beat shapes). action=export from a clip, action=import onto a clip. Dry-run unless apply=true.",
+              _schema({"projectPath": PROJECT_PATH,
+                       "action": _enum(["export", "import"], "Export or import."),
+                       "clipId": _str("Source (export) or target (import) clip id."),
+                       "name": _str("Recipe name (export)."),
+                       "recipe": {"type": "object", "description": "Recipe JSON (import)."},
+                       "apply": _bool("Apply import plan.", False), **response_props},
+                      ["action", "clipId"]),
+              tools.edit_recipe_tool, read_only=False, destructive=True),
+        _tool("kiru_list_effects", "List effects catalogue",
+              "Compact effect ids/categories. Then kiru_effect_schema(id) for legal ranges — never guess values.",
+              _schema({"category": _str("Filter by category."), "tag": _str("Filter by tag.")}),
+              tools.list_effects_tool, read_only=True, idempotent=True),
+        _tool("kiru_effect_schema", "Effect parameter schema",
+              "Full typed/ranged parameter schema for one effect, with defaults and hints.",
+              _schema({"effectId": _str("Effect id from kiru_list_effects.")}, ["effectId"]),
+              tools.effect_schema_tool, read_only=True, idempotent=True),
+        _tool("kiru_apply_effects", "Apply schema-validated effects",
+              "Validate an effect stack against the catalogue (out-of-range = teaching error with legal range) and plan it. Dry-run unless apply=true. Example: {\"clipId\":\"clip-1\",\"stack\":[{\"effect\":\"colour-grade\",\"colSaturation\":20}]}",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id."),
+                       "stack": {"type": "array", "items": {"type": "object"}, "description": "[{effect, ...params}]"},
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["clipId", "stack"]),
+              tools.apply_effects_tool, read_only=False, destructive=True),
+        _tool("kiru_list_motion_presets", "List easing presets",
+              "Named easing feels with cubic-bezier values and honest GUI-model renderability (Overshoot/Anticipation exceed quadratic cy 0..1).",
+              _schema({}), tools.list_motion_presets_tool, read_only=True, idempotent=True),
+        _tool("kiru_apply_easing_preset", "Apply easing preset",
+              "Apply a named easing preset to a motion-keyframe segment; writes closest quadratic, labels approximation error. Dry-run unless apply=true.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id."),
+                       "preset": _enum(["fast-out-snap", "overshoot", "anticipation", "s-curve", "smooth", "linear"], "Preset id."),
+                       "segment": _int("Keyframe pair index (default 0)."),
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["clipId", "preset"]),
+              tools.apply_easing_preset_tool, read_only=False, destructive=True),
+        _tool("kiru_get_effect_graph", "Get effect graph",
+              "Clip effect stack as nodes/edges JSON (stack-graph duality), compact and diff-able.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id.")}, ["clipId"]),
+              tools.get_effect_graph_tool, read_only=True, idempotent=True),
+        _tool("kiru_plan_effect_graph", "Plan effect-graph ops",
+              "Validated graph ops: bypass node, setParam (schema-checked), addNode. Reorder honestly unsupported (fixed pipeline). Dry-run unless apply=true.",
+              _schema({"projectPath": PROJECT_PATH, "clipId": _str("Clip id."),
+                       "ops": {"type": "array", "items": {"type": "object"}, "description": "[{op:bypass|setParam|addNode, ...}]"},
+                       "apply": _bool("Apply generated plan.", False), **response_props},
+                      ["clipId", "ops"]),
+              tools.plan_effect_graph_tool, read_only=False, destructive=True),
         _tool("kiru_undo", "Undo MCP edit",
               "Undo the last MCP edit in this session after checkpointing current state.",
               _schema({"projectPath": PROJECT_PATH, **response_props}), tools.undo,
@@ -2397,10 +2676,13 @@ class McpServer:
                 "isError": True,
             }
         images = result.pop("_images", []) if isinstance(result, dict) else []
-        pretty = isinstance(result, dict) and result.get("responseMode") == "full"
+        # Token efficiency: payload once in structuredContent; text is a
+        # one-line summary (was: full JSON duplicated in both, ~2x wire tax).
+        payload_bytes = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode())
+        summary_keys = ", ".join(list(result)[:6]) if isinstance(result, dict) else type(result).__name__
         content: list[dict[str, Any]] = [{
             "type": "text",
-            "text": json.dumps(result, ensure_ascii=False, indent=2 if pretty else None, separators=None if pretty else (",", ":")),
+            "text": f"{name} ok ({payload_bytes}B structuredContent: {summary_keys})",
         }]
         for image_path in images:
             path = Path(image_path)

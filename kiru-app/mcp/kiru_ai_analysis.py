@@ -852,6 +852,12 @@ def editing_evidence(
         ],
         "dialogueShotSync": dialogue_sync,
         "visualContinuity": visual_continuity,
+        "hookAudit": hook_audit(cues, audio, storyboard),
+        "pacing": pacing_audit(
+            cues,
+            max([float(c["endSec"]) for c in cues] + [float(sh["endSec"]) for sh in shots] + [0.0]),
+            storyboard,
+        ),
         "audioEvidence": {
             "silenceGapCount": len(audio.get("silenceGaps") or []),
             "loudPeakCount": len(audio.get("loudPeaks") or []),
@@ -1783,3 +1789,280 @@ def analyze_video(path: Path, *, start_sec: float = 0.0, duration_sec: float = 0
         path, start_sec=start_sec, duration_sec=duration_sec,
         sample_fps=sample_fps,
     ))
+
+
+# ---------------------------------------------------------------------------
+# Round 9 techniques (deterministic, measured-signal only)
+# ---------------------------------------------------------------------------
+
+PURE_FILLERS = {"um", "uh", "er", "erm", "hmm", "mm", "uhh", "umm"}
+
+
+def hook_audit(cues: list[dict[str, Any]], audio: dict[str, Any] | None = None,
+               storyboard: dict[str, Any] | None = None) -> dict[str, Any]:
+    """First-3-seconds audit from measured signals only.
+
+    Score components are a transparent heuristic ranking signal (Opus-style
+    hook/flow split, but every point is traceable to a measurement) — never
+    a prediction of views or human quality.
+    """
+    window = 3.0
+    opening = [c for c in cues if float(c["startSec"]) < window]
+    first_start = float(cues[0]["startSec"]) if cues else None
+    speech_sec = sum(
+        max(0.0, min(float(c["endSec"]), window) - max(float(c["startSec"]), 0.0))
+        for c in opening
+    )
+    words = sum(len(str(c.get("text", "")).split()) for c in opening)
+    text = " ".join(str(c.get("text", "")) for c in opening)
+    clean = {_clean_word(w) for w in text.split()}
+    has_question = "?" in text
+    has_number = any(ch.isdigit() for ch in text)
+    hook_words = sorted(clean & HOOK_WORDS)
+    peaks = [p for p in (audio or {}).get("loudPeaks") or []
+             if float(p.get("timeSec", 99)) < window]
+    shots = list((storyboard or {}).get("shots") or [])
+    cut_in_window = any(0.1 < float(s["startSec"]) < window for s in shots)
+    motion = [float(s["motionAmount"]) for s in shots
+              if float(s["startSec"]) < window and s.get("motionAmount") is not None]
+    components = {
+        # Dead-air lead-in is the #1 measured hook killer.
+        "startsFast": 25 if first_start is not None and first_start <= 0.5
+                      else 12 if first_start is not None and first_start <= 1.5 else 0,
+        "speechDensity": round(20 * min(1.0, speech_sec / window)) if cues else 0,
+        "hookLanguage": (15 if has_question else 0) + (10 if hook_words else 0)
+                        + (10 if has_number else 0),
+        "energyPeak": 10 if peaks else 0,
+        "visualChange": 10 if cut_in_window else 5 if motion and max(motion) >= 0.05 else 0,
+    }
+    score = min(100, sum(components.values()))
+    fixes = []
+    if first_start is not None and first_start > 0.5:
+        fixes.append({
+            "fix": "trim-lead-in", "deadAirSec": round3(first_start),
+            "suggestedStartSec": round3(max(0.0, first_start - 0.1)),
+            "reason": f"First speech at {first_start:.2f}s; viewers decide before it starts.",
+        })
+    if cues and not (has_question or hook_words or has_number):
+        fixes.append({"fix": "hook-language",
+                      "reason": "No question/number/hook word in first 3s (lexical signal only)."})
+    if cues and speech_sec / window < 0.4:
+        fixes.append({"fix": "tighten-opening",
+                      "reason": f"Only {speech_sec:.1f}s of speech in first 3s."})
+    return {
+        "windowSec": window,
+        "firstSpeechSec": round3(first_start) if first_start is not None else None,
+        "wordsInWindow": words,
+        "speechCoverage": round3(speech_sec / window) if cues else None,
+        "hasQuestion": has_question, "hasNumber": has_number, "hookWords": hook_words,
+        "loudPeaksInWindow": len(peaks), "shotCutInWindow": cut_in_window,
+        "maxMotionInWindow": round3(max(motion)) if motion else None,
+        "scoreComponents": components,
+        "heuristicScore": score,
+        "scoreMeaning": "transparent measured-signal ranking only; not a view/quality prediction",
+        "fixes": fixes,
+    }
+
+
+def pacing_audit(cues: list[dict[str, Any]], duration_sec: float,
+                 storyboard: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Words/min, pause ratio, cut rate, caption readability (CPS)."""
+    total_words = sum(len(str(c.get("text", "")).split()) for c in cues)
+    speech_sec = sum(float(c["endSec"]) - float(c["startSec"]) for c in cues)
+    gaps = [float(cues[i + 1]["startSec"]) - float(cues[i]["endSec"])
+            for i in range(len(cues) - 1)]
+    pause_sec = sum(g for g in gaps if g > 0)
+    windows = []
+    if duration_sec > 0 and cues:
+        for start in range(0, int(duration_sec), 10):
+            w = sum(len(str(c.get("text", "")).split()) for c in cues
+                    if start <= float(c["startSec"]) < start + 10)
+            windows.append({"startSec": start, "wordsPerMin": round3(w * 6)})
+    cps_violations = []
+    for cue in cues:
+        dur = max(0.01, float(cue["endSec"]) - float(cue["startSec"]))
+        cps = len(str(cue.get("text", ""))) / dur
+        if cps > 20 or dur < 0.8:
+            cps_violations.append({
+                "cueId": cue.get("cueId"), "startSec": cue.get("startSec"),
+                "charsPerSec": round3(cps), "durationSec": round3(dur),
+                "issue": "too-fast-to-read" if cps > 20 else "flashes-by",
+            })
+    shots = list((storyboard or {}).get("shots") or [])
+    return {
+        "durationSec": round3(duration_sec),
+        "wordsPerMin": round3(total_words / duration_sec * 60) if duration_sec else None,
+        "speechRatio": round3(speech_sec / duration_sec) if duration_sec else None,
+        "pauseRatio": round3(pause_sec / duration_sec) if duration_sec else None,
+        "longestPauseSec": round3(max(gaps)) if gaps else None,
+        "pausesOver0_7s": sum(1 for g in gaps if g >= 0.7),
+        "wordsPerMinBy10s": windows[:36],
+        "cutsPerMin": round3(max(0, len(shots) - 1) / duration_sec * 60)
+                      if duration_sec and shots else None,
+        "captionReadability": {
+            "violations": cps_violations[:20], "violationCount": len(cps_violations),
+            "standard": "20 chars/sec max, 0.8s min cue (broadcast caption guidance)",
+        },
+        "evidenceType": "measured-transcript-and-shot-metadata",
+    }
+
+
+def dead_air_ranges(
+    cues: list[dict[str, Any]], *, total_sec: float, min_pause: float = 0.7,
+    padding: float = 0.18, target_gap: float | None = None,
+    remove_fillers: bool = False,
+    silence_gaps: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Descript-style shorten-word-gaps + filler removal as keep-ranges.
+
+    target_gap: shorten qualifying gaps TO this length (keeps a breath)
+    instead of padding-based removal. Fillers are only cut when word
+    timings exist or the whole cue is a pure filler — never guessed.
+    Silence gaps (measured audio) confirm transcript gaps when supplied.
+    """
+    removals: list[dict[str, Any]] = []
+    for prev, cue in zip(cues, cues[1:]):
+        gap = float(cue["startSec"]) - float(prev["endSec"])
+        if gap < min_pause:
+            continue
+        if target_gap is not None:
+            keep_each = target_gap / 2
+            start, end = float(prev["endSec"]) + keep_each, float(cue["startSec"]) - keep_each
+        else:
+            start, end = float(prev["endSec"]) + padding, float(cue["startSec"]) - padding
+        if end <= start:
+            continue
+        confirmed = None
+        if silence_gaps is not None:
+            confirmed = any(
+                float(g["startSec"]) < end and float(g["endSec"]) > start
+                for g in silence_gaps
+            )
+        removals.append({
+            "startSec": round3(start), "endSec": round3(end),
+            "durationSec": round3(end - start), "kind": "pause",
+            "gapSec": round3(gap), "after": prev.get("text"), "before": cue.get("text"),
+            "audioSilenceConfirmed": confirmed,
+        })
+    filler_cuts = []
+    if remove_fillers:
+        for cue in cues:
+            words = cue.get("words") or []
+            if words:
+                for word in words:
+                    if _clean_word(str(word.get("text", ""))) in PURE_FILLERS:
+                        filler_cuts.append({
+                            "startSec": round3(float(word["startSec"])),
+                            "endSec": round3(float(word["endSec"])),
+                            "durationSec": round3(float(word["endSec"]) - float(word["startSec"])),
+                            "kind": "filler", "word": word.get("text"),
+                            "timingSource": "word-timestamps",
+                        })
+            elif _clean_word(str(cue.get("text", ""))) in PURE_FILLERS:
+                filler_cuts.append({
+                    "startSec": round3(float(cue["startSec"])),
+                    "endSec": round3(float(cue["endSec"])),
+                    "durationSec": round3(float(cue["endSec"]) - float(cue["startSec"])),
+                    "kind": "filler", "word": cue.get("text"),
+                    "timingSource": "whole-cue",
+                })
+    all_cuts = sorted([*removals, *filler_cuts], key=lambda r: r["startSec"])
+    # Merge overlaps, then invert into keep-ranges over [firstSpeech-pad, total].
+    merged: list[list[float]] = []
+    for cut in all_cuts:
+        if merged and cut["startSec"] <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], cut["endSec"])
+        else:
+            merged.append([cut["startSec"], cut["endSec"]])
+    span_start = max(0.0, float(cues[0]["startSec"]) - padding) if cues else 0.0
+    keep: list[tuple[float, float]] = []
+    cursor = span_start
+    for start, end in merged:
+        if start > cursor:
+            keep.append((cursor, min(start, total_sec)))
+        cursor = max(cursor, end)
+    if cursor < total_sec:
+        keep.append((cursor, total_sec))
+    keep = [(round3(a), round3(b)) for a, b in keep
+            if b - a >= 0.25 or any(float(c["endSec"]) > a and float(c["startSec"]) < b for c in cues)]
+    return {
+        "removed": all_cuts,
+        "keepRangesSec": [{"startSec": a, "endSec": b} for a, b in keep],
+        "removedSec": round3(sum(b - a for a, b in merged)),
+        "fillerTimingNote": (
+            "Fillers cut only from word timestamps or whole-cue fillers; "
+            "embedded fillers without word timings are reported by signals, not cut."
+            if remove_fillers else None
+        ),
+    }
+
+
+def beat_cut_plan_ops(
+    project: dict[str, Any], safe_beats: list[dict[str, Any]],
+    *, min_fragment_sec: float = 0.4,
+) -> dict[str, Any]:
+    """Chain speech-safe beat splits into ONE applyable plan.
+
+    Each split names idA/idB explicitly, so the next split targets the
+    right-hand piece with a recalculated offset — the old code returned
+    individual suggestions because offsets shift after each split.
+    Beats closer than min_fragment to a previous cut are skipped+reported.
+    """
+    geom = timeline_geometry(project)
+    by_clip: dict[str, list[float]] = {}
+    for row in safe_beats:
+        by_clip.setdefault(str(row["clipId"]), []).append(float(row["timeSec"]))
+    operations: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for clip in project.get("clips") or []:
+        beats = sorted(by_clip.get(str(clip.get("id")), []))
+        if not beats:
+            continue
+        index = (project.get("clips") or []).index(clip)
+        clip_start = geom["starts"][index]
+        current_id = str(clip.get("id"))
+        current_start = clip_start
+        for n, beat in enumerate(beats):
+            offset = beat - current_start
+            if offset < min_fragment_sec:
+                skipped.append({"timeSec": round3(beat), "clipId": clip.get("id"),
+                                "reason": f"within {min_fragment_sec}s of previous cut/edge"})
+                continue
+            id_a, id_b = f"{clip.get('id')}-beat{n}a", f"{clip.get('id')}-beat{n}b"
+            operations.append({
+                "op": "split_clip", "clipId": current_id,
+                "offsetSec": round3(offset), "idA": id_a, "idB": id_b,
+                "reason": f"Beat-aligned cut at {beat:.2f}s (speech-checked).",
+            })
+            current_id, current_start = id_b, beat
+    return {"operations": operations, "skippedBeats": skipped}
+
+
+def punch_in_plan(
+    project: dict[str, Any], at_sec: float, *, scale: float = 118,
+    reason: str = "Emphasis punch-in",
+) -> dict[str, Any] | None:
+    """Split at the emphasis moment and scale the second piece up.
+
+    Classic talking-head pattern-interrupt. Returns None (with no plan
+    invented) when the moment is too close to a clip edge to split safely.
+    """
+    geom = timeline_geometry(project)
+    for index, clip in enumerate(project.get("clips") or []):
+        start, dur = geom["starts"][index], geom["durations"][index]
+        offset = at_sec - start
+        if 0.8 <= offset <= dur - 0.8:
+            id_b = f"{clip.get('id')}-punch"
+            return {
+                "title": "Punch-in zoom",
+                "rationale": f"{reason} at {at_sec:.2f}s: split + scale to {scale:g}%.",
+                "operations": [
+                    {"op": "split_clip", "clipId": clip.get("id"),
+                     "offsetSec": round3(offset), "idA": f"{clip.get('id')}-pre",
+                     "idB": id_b, "reason": reason},
+                    {"op": "patch_clip", "clipId": id_b,
+                     "patch": {"scaleX": scale, "scaleY": scale},
+                     "reason": "Punch-in scale on emphasis piece."},
+                ],
+            }
+    return None

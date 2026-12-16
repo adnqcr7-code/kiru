@@ -421,7 +421,8 @@ export function normalizeColors<T extends { clips: TimelineClip[]; audioClips?: 
     else audioOut.push({ ...a, color: nextColor(clips, audioOut) });
   }
   // Old projects have no aspect — default 16:9 (9:16 is preview-only).
-  const aspect = (project as { aspect?: Aspect }).aspect ?? "16:9";
+  const rawAspect = (project as { aspect?: string }).aspect;
+  const aspect: Aspect = rawAspect === "9:16" ? "9:16" : "16:9";
   return { ...project, aspect, clips, audioClips: audioOut };
 }
 
@@ -769,7 +770,7 @@ export const FILTERS: Record<
   VIVID: {
     accent: "#ff6b2c",
     grade: "saturate(1.8) contrast(1.2)",
-    label: "Vivid — colour turned all the way up",
+    label: "Vivid — colour, maxed",
     swatch: "linear-gradient(135deg,#ff3d00,#ffd23f 50%,#00e5ff)",
   },
   MONO: {
@@ -799,7 +800,7 @@ export const FILTERS: Record<
   NOIR: {
     accent: "#9a9a9a",
     grade: "grayscale(1) contrast(1.4) brightness(0.9)",
-    label: "Noir — hard black and white",
+    label: "Noir — hard monochrome",
     swatch: "linear-gradient(135deg,#eeeeee,#555555 55%,#000000)",
   },
   NEON: {

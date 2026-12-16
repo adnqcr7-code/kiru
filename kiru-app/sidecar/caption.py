@@ -92,6 +92,29 @@ def group_words(words, max_chars=42, min_dur=0.8, gap_split=0.6):
         if not text:
             continue
         ws, we = float(w["start"]), float(w["end"])
+        # Round 9: sanitize corrupt word timings (negative, NaN,
+        # end before start) — they produced cues validate_project
+        # rejects at export, failing the whole export for one cue.
+        if ws != ws or we != we:  # NaN
+            continue
+        ws = max(0.0, ws)
+        we = max(ws, we)
+        # Round 9: a single word longer than max_chars (URL, long
+        # compound) made a cue over the 42-char export cap. Split
+        # it into <=max_chars chunks over its own time span.
+        if len(text) > max_chars:
+            flush()
+            chunks = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+            span = max(we - ws, 0.1 * len(chunks))
+            for j, chunk in enumerate(chunks):
+                cs = ws + span * j / len(chunks)
+                ce = ws + span * (j + 1) / len(chunks)
+                cues.append({
+                    "start": round(cs, 3),
+                    "end": round(max(ce, cs + 0.1), 3),
+                    "text": chunk,
+                })
+            continue
         if cur is None:
             cur = {"start": ws, "end": we, "words": [text]}
             continue
@@ -107,11 +130,17 @@ def group_words(words, max_chars=42, min_dur=0.8, gap_split=0.6):
         if text and text[-1] in ".?!":
             flush()
     flush()
-    # Clamp overlaps: a cue's end must not pass the next cue's start.
+    # Round 9: sort (whisper words can arrive slightly out of
+    # order) and clamp overlaps without ever making end <= start
+    # or leaving an overlap when the next cue starts inside this
+    # cue's minimum duration.
+    cues.sort(key=lambda c: c["start"])
     for a, b in zip(cues, cues[1:]):
         if a["end"] > b["start"]:
-            a["end"] = round(max(a["start"] + 0.1, b["start"]), 3)
-    return cues
+            a["end"] = round(max(a["start"] + 0.05, min(b["start"], a["end"])), 3)
+            if a["end"] > b["start"] and b["start"] > a["start"]:
+                a["end"] = round(b["start"], 3)
+    return [c for c in cues if c["end"] > c["start"] and c["text"]]
 
 
 def main():
